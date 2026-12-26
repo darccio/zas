@@ -10,8 +10,7 @@ import (
 
 func TestInitRunWriteFailureReturnsError(t *testing.T) {
 	t.Chdir(t.TempDir())
-	// Make Dir a regular file so os.WriteFile(ConfigFile, ...) - which
-	// treats it as a directory - fails deterministically.
+	// Make Dir a regular file so it cannot hold the scaffold files.
 	if err := os.WriteFile(Dir, []byte("not a directory"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -134,5 +133,66 @@ func TestInitRunWithForceOverwritesExisting(t *testing.T) {
 	}
 	if string(gotLayout) == "stale layout" {
 		t.Fatal("layout.html was not overwritten with -force")
+	}
+}
+
+func TestInitRunRejectsLinkedScaffoldDirectory(t *testing.T) {
+	t.Chdir(t.TempDir())
+	outside := t.TempDir()
+	if err := os.Symlink(outside, Dir); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, force := range []bool{false, true} {
+		if err := (&Init{Force: force}).Run(); err == nil {
+			t.Errorf("Init.Run() with Force=%t accepted a linked .zas directory", force)
+		}
+	}
+	entries, err := os.ReadDir(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatal("Init.Run() created files outside the site")
+	}
+}
+
+func TestInitRunPreservesScaffoldLinkTargets(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.Mkdir(Dir, DefaultDirPerm); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	missing := filepath.Join(outside, "missing")
+	existing := filepath.Join(outside, "existing")
+	const original = "original content"
+	if err := os.WriteFile(existing, []byte(original), DefaultFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	for path, target := range map[string]string{ConfigFile: missing, LayoutFile: existing} {
+		if err := os.Symlink(target, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, force := range []bool{false, true} {
+		if err := (&Init{Force: force}).Run(); err != nil {
+			t.Fatalf("Init.Run() with Force=%t: %v", force, err)
+		}
+		for _, path := range []string{ConfigFile, LayoutFile} {
+			info, err := os.Lstat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if force && !info.Mode().IsRegular() || !force && info.Mode()&os.ModeSymlink == 0 {
+				t.Errorf("%s with Force=%t has mode %v", path, force, info.Mode())
+			}
+		}
+		if _, err := os.Lstat(missing); !os.IsNotExist(err) {
+			t.Errorf("Init.Run() with Force=%t: missing target stat = %v, want not exist", force, err)
+		}
+		if got, err := os.ReadFile(existing); err != nil || string(got) != original {
+			t.Errorf("Init.Run() with Force=%t: existing target = %q, %v", force, got, err)
+		}
 	}
 }
