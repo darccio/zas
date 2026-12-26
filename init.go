@@ -19,6 +19,8 @@
 package zas
 
 import (
+	"crypto/rand"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -238,43 +240,78 @@ type Init struct {
 // Run scaffolds Dir, and writes a default ConfigFile and LayoutFile.
 // Without Force set, an existing ConfigFile or LayoutFile is left
 // untouched (Run says so rather than staying silent about it); with
-// Force set, both are overwritten unconditionally.
+// Force set, both entries are replaced without following links at those names.
 func (i *Init) Run() error {
 	path, err := filepath.Abs(Dir)
 	if err != nil {
 		return err
 	}
-	if _, statErr := os.Stat(Dir); os.IsNotExist(statErr) {
-		if err := os.Mkdir(Dir, DefaultDirPerm); err != nil {
+	site, err := os.OpenRoot(".")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = site.Close() }()
+
+	switch err := site.Mkdir(Dir, DefaultDirPerm); {
+	case err == nil:
+		fmt.Printf("Initialized empty %s repository in %s\n", DisplayName, path)
+	case errors.Is(err, os.ErrExist):
+		info, err := site.Lstat(Dir)
+		if err != nil {
 			return err
 		}
-		fmt.Printf("Initialized empty %s repository in %s\n", DisplayName, path)
-	} else {
+		if !info.IsDir() {
+			return fmt.Errorf("%s is not a directory", Dir)
+		}
 		fmt.Printf("Reinitialized existing %s repository in %s\n", DisplayName, path)
+	default:
+		return err
 	}
 	config, err := yaml.Marshal(DefaultConfig())
 	if err != nil {
 		return err
 	}
-	if err := i.writeScaffold(ConfigFile, config); err != nil {
+	if err := i.writeScaffold(site, ConfigFile, config); err != nil {
 		return err
 	}
-	return i.writeScaffold(LayoutFile, []byte(defaultLayout))
+	return i.writeScaffold(site, LayoutFile, []byte(defaultLayout))
 }
 
-// writeScaffold writes data to path, creating or overwriting it, unless
-// path already exists and Force is false - in which case it leaves the
-// existing file untouched and prints that it did, instead of silently
-// discarding whatever is there.
-func (i *Init) writeScaffold(path string, data []byte) error {
-	if !i.Force {
-		switch _, statErr := os.Stat(path); {
-		case statErr == nil:
-			fmt.Printf("%s already exists, not overwriting (use -force to overwrite)\n", path)
-			return nil
-		case !os.IsNotExist(statErr):
-			return statErr
-		}
+func (i *Init) writeScaffold(site *os.Root, path string, data []byte) (err error) {
+	name := path
+	if i.Force {
+		// Stage the contents beside the destination. Renaming replaces the
+		// entry itself, so even a symlink or hard link target stays untouched.
+		name = filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+"."+rand.Text()+".tmp")
 	}
-	return os.WriteFile(path, data, DefaultFilePerm)
+	// Keep every operation rooted in the site even if a parent changes
+	// after the directory check. Exclusive creation never opens an entry
+	// that already exists, including a dangling symlink.
+	file, err := site.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, DefaultFilePerm)
+	if !i.Force && errors.Is(err, os.ErrExist) {
+		fmt.Printf("%s already exists, not overwriting (use -force to overwrite)\n", path)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if i.Force {
+		defer func() {
+			if err != nil {
+				_ = site.Remove(name)
+			}
+		}()
+	}
+	_, err = file.Write(data)
+	closeErr := file.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if i.Force {
+		return site.Rename(name, path)
+	}
+	return nil
 }
