@@ -29,7 +29,6 @@ func assertNoStrayTempFiles(t *testing.T, dir string) {
 }
 
 func TestAtomicWriteFileLeavesExistingContentOnError(t *testing.T) {
-	gen := &Generator{}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "out.txt")
 	original := "original content, must survive a failed write"
@@ -38,7 +37,7 @@ func TestAtomicWriteFileLeavesExistingContentOnError(t *testing.T) {
 	}
 
 	wantErr := errors.New("boom")
-	err := gen.atomicWriteFile(path, func(w io.Writer) error {
+	err := atomicWriteFile(dir, path, DefaultFilePerm, func(w io.Writer) error {
 		if _, werr := io.WriteString(w, "partial-new-bytes-that-must-never-land"); werr != nil {
 			return werr
 		}
@@ -59,12 +58,11 @@ func TestAtomicWriteFileLeavesExistingContentOnError(t *testing.T) {
 }
 
 func TestAtomicWriteFileLeavesNoFileOnErrorWhenAbsent(t *testing.T) {
-	gen := &Generator{}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "out.txt")
 
 	wantErr := errors.New("boom")
-	err := gen.atomicWriteFile(path, func(w io.Writer) error {
+	err := atomicWriteFile(dir, path, DefaultFilePerm, func(w io.Writer) error {
 		_, _ = io.WriteString(w, "partial-bytes-that-must-never-land")
 		return wantErr
 	})
@@ -79,12 +77,11 @@ func TestAtomicWriteFileLeavesNoFileOnErrorWhenAbsent(t *testing.T) {
 }
 
 func TestAtomicWriteFileSuccessSetsDefaultPermissionsAndContent(t *testing.T) {
-	gen := &Generator{}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "out.txt")
 	want := "hello atomic world"
 
-	err := gen.atomicWriteFile(path, func(w io.Writer) error {
+	err := atomicWriteFile(dir, path, DefaultFilePerm, func(w io.Writer) error {
 		_, werr := io.WriteString(w, want)
 		return werr
 	})
@@ -110,7 +107,6 @@ func TestAtomicWriteFileSuccessSetsDefaultPermissionsAndContent(t *testing.T) {
 }
 
 func TestAtomicWriteFileOverwritesExistingContentOnSuccess(t *testing.T) {
-	gen := &Generator{}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "out.txt")
 	if err := os.WriteFile(path, []byte("stale content"), 0o644); err != nil {
@@ -118,7 +114,7 @@ func TestAtomicWriteFileOverwritesExistingContentOnSuccess(t *testing.T) {
 	}
 
 	want := "fresh content"
-	err := gen.atomicWriteFile(path, func(w io.Writer) error {
+	err := atomicWriteFile(dir, path, DefaultFilePerm, func(w io.Writer) error {
 		_, werr := io.WriteString(w, want)
 		return werr
 	})
@@ -133,4 +129,53 @@ func TestAtomicWriteFileOverwritesExistingContentOnSuccess(t *testing.T) {
 		t.Fatalf("content = %q, want %q", got, want)
 	}
 	assertNoStrayTempFiles(t, dir)
+}
+
+func TestAtomicWriteFileContainsDeployParents(t *testing.T) {
+	dir := t.TempDir()
+	deploy, outside := filepath.Join(dir, "deploy"), filepath.Join(dir, "outside")
+	for _, path := range []string{deploy, outside} {
+		if err := os.Mkdir(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gen := &Generator{Config: ConfigSection{Name: ConfigSection{"deploy": deploy}}}
+	if err := os.Symlink(filepath.Join("..", "outside"), filepath.Join(deploy, "external")); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{"external/out.txt", "external/nested/out.txt"} {
+		called := false
+		err := gen.atomicWriteFile(gen.BuildDeployPath(filepath.FromSlash(path)), func(io.Writer) error {
+			called = true
+			return nil
+		})
+		if err == nil || called {
+			t.Fatalf("write to %q: err = %v, callback called = %t; want rejection before writing", path, err, called)
+		}
+	}
+	entries, err := os.ReadDir(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatal("output writer created entries outside deploy")
+	}
+
+	if err := os.Mkdir(filepath.Join(deploy, "real"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", filepath.Join(deploy, "internal")); err != nil {
+		t.Fatal(err)
+	}
+	if err := gen.atomicWriteFile(gen.BuildDeployPath(filepath.Join("internal", "out.txt")), func(w io.Writer) error {
+		_, err := io.WriteString(w, "inside deploy")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(deploy, "real", "out.txt"))
+	if err != nil || string(got) != "inside deploy" {
+		t.Fatalf("in-root write: got %q, err = %v", got, err)
+	}
 }
