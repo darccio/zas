@@ -20,6 +20,7 @@ package zas
 
 import (
 	"bytes"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	thtml "html/template"
@@ -322,54 +323,70 @@ func (gen *Generator) existsFold(name string) bool {
 	return found
 }
 
-// atomicWriteFile calls write with a temporary file in path's own directory
-// (same filesystem, so the rename below is atomic), then renames it onto
-// path once write fully succeeds. path itself is never opened or truncated,
-// so an interruption at any point - panic, crash, SIGKILL, power loss -
-// before the rename leaves it holding either its previous complete content
-// or nothing, never a partial write. On any error the temporary file is
-// removed instead of left behind.
-//
-// path's directory is created here, on demand, rather than upfront by
-// walk for every source directory it visits: a source directory whose
-// entire content is skipped (e.g. one holding only a .zas.yml) would
-// otherwise get a permanently empty counterpart in deploy, since nothing
-// else ever writes into it or cleans it up. Creating it only when there's
-// an actual file to place in it means a directory with no deployable
-// content never gets a deploy-side counterpart at all. os.MkdirAll is
-// safe to call concurrently for the same path - a race between two
-// renderAsync goroutines both wanting the same parent directory ends with
-// one creating it and the other finding it already there, neither an
-// error.
-func (gen *Generator) atomicWriteFile(path string, write func(io.Writer) error) (err error) {
-	if err = os.MkdirAll(filepath.Dir(path), DefaultDirPerm); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
+func (gen *Generator) atomicWriteFile(path string, write func(io.Writer) error) error {
+	return atomicWriteFile(gen.GetDeployPath(), path, DefaultFilePerm, write)
+}
+
+// atomicWriteFile stages content next to the destination, then replaces it
+// only after the write, permission change, and close succeed. Create parent
+// directories on demand so skipped source directories leave no output.
+// Resolve every child operation through root, including cleanup and rename,
+// so symlinked parents cannot redirect writes outside the selected directory.
+func atomicWriteFile(base, path string, mode os.FileMode, write func(io.Writer) error) (err error) {
+	base, err = filepath.Abs(base)
 	if err != nil {
 		return err
 	}
-	tmpPath := f.Name()
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	relative, err := filepath.Rel(base, absolute)
+	if err != nil || !filepath.IsLocal(relative) || relative == "." {
+		return fmt.Errorf("output path %q is outside %q", path, base)
+	}
+	if err := os.MkdirAll(base, DefaultDirPerm); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+
+	parent := filepath.Dir(relative)
+	if err := root.MkdirAll(parent, DefaultDirPerm); err != nil {
+		return err
+	}
+	var f *os.File
+	var tmpPath string
+	for {
+		tmpPath = filepath.Join(parent, ".zas-"+rand.Text()+".tmp")
+		f, err = root.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if !errors.Is(err, os.ErrExist) {
+			break
+		}
+	}
+	if err != nil {
+		return err
+	}
 	defer func() {
 		if err != nil {
-			_ = os.Remove(tmpPath)
+			_ = root.Remove(tmpPath)
 		}
 	}()
 	if err = write(f); err != nil {
 		_ = f.Close()
 		return err
 	}
-	// os.CreateTemp always creates with mode 0600, regardless of
-	// DefaultFilePerm, so the final file's permissions must be set
-	// explicitly before it replaces path.
-	if err = f.Chmod(DefaultFilePerm); err != nil {
+	if err = f.Chmod(mode); err != nil {
 		_ = f.Close()
 		return err
 	}
 	if err = f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpPath, path)
+	return root.Rename(tmpPath, relative)
 }
 
 // Generate renders and writes the file at data.Path using the given
@@ -1503,13 +1520,10 @@ func (gen *Generator) copy(dstPath, srcPath string) (err error) {
 	if err != nil {
 		return err
 	}
-	if err = gen.atomicWriteFile(dstPath, func(w io.Writer) error {
+	return atomicWriteFile(gen.GetDeployPath(), dstPath, info.Mode(), func(w io.Writer) error {
 		_, err := io.Copy(w, src)
 		return err
-	}); err != nil {
-		return err
-	}
-	return os.Chmod(dstPath, info.Mode())
+	})
 }
 
 // resolveEmbedSrc resolves an <embed src="..."> attribute to an absolute

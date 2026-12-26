@@ -40,7 +40,7 @@ func TestCopyPreservesExecutableBit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	gen := &Generator{}
+	gen := &Generator{Config: ConfigSection{Name: ConfigSection{"deploy": filepath.Dir(dst)}}}
 	if err := gen.copy(dst, src); err != nil {
 		t.Fatalf("copy() error = %v, want nil", err)
 	}
@@ -65,7 +65,7 @@ func TestCopyPreservesNonExecutableMode(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	gen := &Generator{}
+	gen := &Generator{Config: ConfigSection{Name: ConfigSection{"deploy": filepath.Dir(dst)}}}
 	if err := gen.copy(dst, src); err != nil {
 		t.Fatalf("copy() error = %v, want nil", err)
 	}
@@ -77,7 +77,7 @@ func TestCopyPreservesNonExecutableMode(t *testing.T) {
 	// A regression check for the fix itself, not just the executable case:
 	// the deployed mode should track the source's own mode (0640) rather
 	// than always landing on the fixed DefaultFilePerm (0644) that
-	// atomicWriteFile applies before copy's chmod runs.
+	// used for generated pages.
 	if got, want := info.Mode().Perm(), os.FileMode(0o640); got != want {
 		t.Fatalf("deployed file mode = %o, want %o (source's own mode preserved, not the fixed default)", got, want)
 	}

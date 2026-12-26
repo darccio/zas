@@ -379,7 +379,7 @@ func (gen *Generator) writeFeedManifest(manifest feedManifest) error {
 		return err
 	}
 	contents = append(contents, '\n')
-	return gen.atomicWriteFile(feedManifestPath, func(writer io.Writer) error {
+	return atomicWriteFile(Dir, feedManifestPath, DefaultFilePerm, func(writer io.Writer) error {
 		_, err := writer.Write(contents)
 		return err
 	})

@@ -417,7 +417,7 @@ func (gen *Generator) finishMarkdownOutputs() error {
 		return os.Remove(manifestPath)
 	}
 	manifest := markdownManifest{Version: 1, Deploy: state.deploy, Files: state.current}
-	return gen.atomicWriteFile(manifestPath, func(w io.Writer) error {
+	return atomicWriteFile(Dir, manifestPath, DefaultFilePerm, func(w io.Writer) error {
 		return json.NewEncoder(w).Encode(manifest)
 	})
 }
@@ -437,7 +437,7 @@ func (gen *Generator) recoverMarkdownOwnership() error {
 		files[path] = digest
 	}
 	manifest := markdownManifest{Version: 1, Deploy: state.deploy, Files: files}
-	return gen.atomicWriteFile(filepath.Join(Dir, markdownManifestName), func(w io.Writer) error {
+	return atomicWriteFile(Dir, filepath.Join(Dir, markdownManifestName), DefaultFilePerm, func(w io.Writer) error {
 		return json.NewEncoder(w).Encode(manifest)
 	})
 }
