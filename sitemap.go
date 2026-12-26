@@ -35,6 +35,11 @@ const (
 	sitemapXhtmlNS       = "http://www.w3.org/1999/xhtml"
 	sitemapFileName      = "sitemap.xml"
 	sitemapIndexFileName = "sitemap-index.xml"
+
+	// Bound amplification across the entire build, including across shards.
+	sitemapMaxTranslationMembers = 256
+	sitemapXMLOverhead           = 256 // XML declaration and <urlset> wrapper
+	sitemapLinkOverhead          = int64(len(`<xhtml:link rel="alternate" hreflang="" href=""></xhtml:link>`))
 )
 
 // sitemapMaxURLsPerFile and sitemapMaxBytesPerFile bound how many <url>
@@ -43,12 +48,12 @@ const (
 // shards. Both stay comfortably under the sitemaps.org hard limits (50,000
 // URLs / 50MB uncompressed) rather than sitting right at them - the byte
 // count in particular is an estimate, not a measured value (see
-// estimateSitemapEntryBytes). They're vars, not consts, purely so an e2e
-// test can shrink sitemapMaxURLsPerFile to exercise sharding without
-// writing tens of thousands of real files to disk.
+// shardSitemapEntries). The budgets are variables so tests can exercise
+// the limits without generating large sitemaps.
 var (
-	sitemapMaxURLsPerFile  = 45000
-	sitemapMaxBytesPerFile = 45 * 1000 * 1000
+	sitemapMaxURLsPerFile          = 45000
+	sitemapMaxBytesPerFile         = 45 * 1000 * 1000
+	sitemapMaxAlternateBytes int64 = 450 * 1000 * 1000
 )
 
 // sitemapURLSet is the root element of a plain (non-sharded) sitemap.
@@ -157,7 +162,10 @@ func (gen *Generator) generateSitemap() (sitemapURL string, err error) {
 		return "", err
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].loc < entries[j].loc })
-	shards := shardSitemapEntries(entries)
+	shards, err := shardSitemapEntries(entries, clusters)
+	if err != nil {
+		return "", err
+	}
 	return gen.writeSitemapFiles(shards, clusters)
 }
 
@@ -437,72 +445,93 @@ func sitemapClusterKey(deployRelPath, langDir string, hasLangDir bool) string {
 	return strings.TrimPrefix(deployRelPath, prefix)
 }
 
-// buildHreflangClusters groups entries by clusterKey, and attaches a
-// reciprocal xhtml:link set (including a self-reference) to every member
-// of any cluster with 2 or more entries. A singleton cluster (a translated
+type sitemapCluster struct {
+	members   []*sitemapEntry
+	linkBytes int64 // one complete set of alternate links
+}
+
+// buildHreflangClusters groups entries by clusterKey and checks the total
+// size of their reciprocal alternate links before any links are built. A singleton cluster (a translated
 // page with no sibling yet, or a page not in any directory-based i18n
 // cluster at all) is not an error - partial translation coverage is
 // expected - it's simply excluded from hreflang for that URL. Two members
 // of one cluster resolving to the *same* language is a hard error: there's
 // no way to say which is canonical, so the whole sitemap step fails rather
 // than ship a self-contradictory hreflang set.
-func buildHreflangClusters(entries []*sitemapEntry) (map[string][]*sitemapEntry, error) {
+func buildHreflangClusters(entries []*sitemapEntry) (map[string]sitemapCluster, error) {
 	byKey := make(map[string][]*sitemapEntry)
 	for _, e := range entries {
 		if e.language == "" {
 			continue
 		}
+		if len(byKey[e.clusterKey]) == sitemapMaxTranslationMembers {
+			return nil, fmt.Errorf("sitemap: translation cluster %q exceeds %d members", e.clusterKey, sitemapMaxTranslationMembers)
+		}
 		byKey[e.clusterKey] = append(byKey[e.clusterKey], e)
 	}
-	clusters := make(map[string][]*sitemapEntry)
+	clusters := make(map[string]sitemapCluster)
+	remaining := sitemapMaxAlternateBytes
 	for key, members := range byKey {
 		if len(members) < 2 {
 			continue
 		}
 		seen := make(map[string]string, len(members))
+		var linkBytes int64
 		for _, m := range members {
 			if other, dup := seen[m.language]; dup {
 				return nil, fmt.Errorf("sitemap: %s and %s resolve to the same language %q within one translation cluster - can't build reciprocal hreflang", other, m.deployRelPath, m.language)
 			}
 			seen[m.language] = m.deployRelPath
+			linkBytes += sitemapLinkOverhead + sitemapEscapedBytes(m.loc) + sitemapEscapedBytes(m.language)
+			if linkBytes > remaining/int64(len(members)) {
+				return nil, fmt.Errorf("sitemap: translation links exceed the build budget of %d bytes", sitemapMaxAlternateBytes)
+			}
 		}
-		clusters[key] = members
+		remaining -= linkBytes * int64(len(members))
+		clusters[key] = sitemapCluster{members: members, linkBytes: linkBytes}
 	}
 	return clusters, nil
 }
 
-// estimateSitemapEntryBytes conservatively estimates the serialized size
-// of entry's <url> block, without actually marshaling it: sharding is a
-// defensive backstop for sites nowhere near common Zas site sizes, so an
-// approximate-but-safe estimate is preferred over the complexity of
-// incremental XML encoding+measuring.
-func estimateSitemapEntryBytes(entry *sitemapEntry, clusters map[string][]*sitemapEntry) int {
-	const perURLOverhead = 64 // "<url>", "</url>", "<loc>", "</loc>", "<lastmod>", "</lastmod>"
-	const perLinkOverhead = 64
-	n := perURLOverhead + len(entry.loc) + len(entry.lastmod)
-	n += len(clusters[entry.clusterKey]) * (perLinkOverhead + len(entry.loc) + 16)
+// sitemapEscapedBytes bounds encoding/xml's output without materializing
+// escaped strings. Invalid UTF-8 bytes and forbidden ASCII controls can
+// become a three-byte replacement rune.
+func sitemapEscapedBytes(s string) int64 {
+	n := int64(len(s))
+	for _, r := range s {
+		switch r {
+		case '"', '\'', '\t', '\n', '\r':
+			n += 5
+		case '&':
+			n += 4
+		case '<', '>':
+			n += 3
+		default:
+			if r < ' ' || r == '\uFFFD' {
+				n += 2
+			}
+		}
+	}
 	return n
 }
 
-// shardSitemapEntries splits entries (already sorted by loc) into
-// consecutive shards, each capped at sitemapMaxURLsPerFile URLs and an
-// estimated sitemapMaxBytesPerFile serialized bytes. Stable shard
-// boundaries across runs (as long as the URL set itself doesn't change)
-// fall out of entries already being sorted before this is called.
-func shardSitemapEntries(entries []*sitemapEntry) [][]*sitemapEntry {
-	return shardSitemapEntriesWithClusters(entries, nil)
-}
-
-func shardSitemapEntriesWithClusters(entries []*sitemapEntry, clusters map[string][]*sitemapEntry) [][]*sitemapEntry {
-	if len(entries) == 0 {
-		return nil
-	}
+// shardSitemapEntries splits entries (already sorted by loc) using an
+// upper bound on the serialized size, including alternate links.
+func shardSitemapEntries(entries []*sitemapEntry, clusters map[string]sitemapCluster) ([][]*sitemapEntry, error) {
 	var shards [][]*sitemapEntry
 	var current []*sitemapEntry
-	var currentBytes int
+	limit := int64(sitemapMaxBytesPerFile) - sitemapXMLOverhead
+	var currentBytes int64
 	for _, e := range entries {
-		size := estimateSitemapEntryBytes(e, clusters)
-		if len(current) > 0 && (len(current) >= sitemapMaxURLsPerFile || currentBytes+size > sitemapMaxBytesPerFile) {
+		const perURLOverhead = int64(len("<url></url><loc></loc><lastmod></lastmod>"))
+		size := perURLOverhead + sitemapEscapedBytes(e.loc) + sitemapEscapedBytes(e.lastmod)
+		if e.language != "" {
+			size += clusters[e.clusterKey].linkBytes
+		}
+		if size > limit {
+			return nil, fmt.Errorf("sitemap: entry %q exceeds the per-file byte budget", e.deployRelPath)
+		}
+		if len(current) >= sitemapMaxURLsPerFile || size > limit-currentBytes {
 			shards = append(shards, current)
 			current = nil
 			currentBytes = 0
@@ -513,7 +542,7 @@ func shardSitemapEntriesWithClusters(entries []*sitemapEntry, clusters map[strin
 	if len(current) > 0 {
 		shards = append(shards, current)
 	}
-	return shards
+	return shards, nil
 }
 
 // writeSitemapFiles writes shards to the deploy root: a single sitemap.xml
@@ -521,7 +550,7 @@ func shardSitemapEntriesWithClusters(entries []*sitemapEntry, clusters map[strin
 // sitemap-index.xml when there's more than one. It returns the absolute
 // URL of whichever file robots.txt should reference - the plain sitemap's
 // own URL, or the index's, never an individual shard's.
-func (gen *Generator) writeSitemapFiles(shards [][]*sitemapEntry, clusters map[string][]*sitemapEntry) (string, error) {
+func (gen *Generator) writeSitemapFiles(shards [][]*sitemapEntry, clusters map[string]sitemapCluster) (string, error) {
 	baseurl := gen.Config.GetSection("site").GetString("baseurl")
 	hasHreflang := len(clusters) > 0
 	if len(shards) == 1 {
@@ -551,14 +580,15 @@ func (gen *Generator) writeSitemapFiles(shards [][]*sitemapEntry, clusters map[s
 
 // writeSitemapShard writes one sitemap file (either the only one, or one
 // numbered shard among several) to name under the deploy root.
-func (gen *Generator) writeSitemapShard(name string, entries []*sitemapEntry, clusters map[string][]*sitemapEntry, hasHreflang bool) error {
+func (gen *Generator) writeSitemapShard(name string, entries []*sitemapEntry, clusters map[string]sitemapCluster, hasHreflang bool) error {
 	urlset := sitemapURLSet{Xmlns: sitemapNS}
 	if hasHreflang {
 		urlset.XmlnsXhtml = sitemapXhtmlNS
 	}
 	for _, e := range entries {
 		entry := sitemapURLEntry{Loc: e.loc, Lastmod: e.lastmod}
-		if members := clusters[e.clusterKey]; len(members) > 1 {
+		if members := clusters[e.clusterKey].members; e.language != "" && len(members) > 0 {
+			entry.Links = make([]sitemapXhtmlLink, 0, len(members))
 			for _, m := range members {
 				entry.Links = append(entry.Links, sitemapXhtmlLink{
 					Rel:      "alternate",
