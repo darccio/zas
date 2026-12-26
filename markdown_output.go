@@ -454,7 +454,7 @@ func (gen *Generator) renderMarkdownTwin(path string, input []byte) error {
 	if title, ok := leadingH1Text(preview.Bytes()); ok {
 		data.FirstTitle = title
 	}
-	processed, err := executeMarkdownTemplate(input, &data)
+	processed, err := executeMarkdownTemplate(input, &data, nil)
 	if err != nil {
 		return err
 	}
@@ -477,7 +477,8 @@ func (gen *Generator) renderMarkdownTwin(path string, input []byte) error {
 	if title, ok := leadingH1Text(preview.Bytes()); ok {
 		data.FirstTitle = title
 	}
-	body, err := gen.expandMarkdownEmbeds(stripMarkdownConfig(processed), &data, filepath.Dir(path), 0, true)
+	budget := markdownEmbedBudget{remainingEmbeds: maxMarkdownEmbeds, remainingBytes: maxMarkdownEmbedBytes}
+	body, err := gen.expandMarkdownEmbeds(stripMarkdownConfig(processed), &data, filepath.Dir(path), 0, true, &budget)
 	if err != nil {
 		return fmt.Errorf("markdown output: %w; set publish_markdown: false on this page to retain HTML-only rendering", err)
 	}
@@ -494,7 +495,7 @@ func (gen *Generator) renderMarkdownTwin(path string, input []byte) error {
 	return gen.renderPrepared(path, converted.Bytes(), &data)
 }
 
-func executeMarkdownTemplate(input []byte, data *ZasData) ([]byte, error) {
+func executeMarkdownTemplate(input []byte, data *ZasData, budget *markdownEmbedBudget) ([]byte, error) {
 	if pageOptsOutOfTemplating(input) || !bytes.Contains(input, templateActionOpen) {
 		return input, nil
 	}
@@ -502,14 +503,14 @@ func executeMarkdownTemplate(input []byte, data *ZasData) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	var output bytes.Buffer
+	output := markdownEmbedBuffer{budget: budget}
 	if err := parsed.Execute(&output, data); err != nil {
 		return nil, err
 	}
-	if bytes.Contains(output.Bytes(), templateActionOpen) {
+	if bytes.Contains(output.buf.Bytes(), templateActionOpen) {
 		return nil, errors.New("rendered Markdown contains unresolved Go template delimiters; use template: false for literal template documentation, or publish_markdown: false for HTML-only rendering")
 	}
-	return output.Bytes(), nil
+	return output.buf.Bytes(), nil
 }
 
 func stripMarkdownConfig(input []byte) []byte {
@@ -519,6 +520,48 @@ func stripMarkdownConfig(input []byte) []byte {
 	start := bytes.Index(input, []byte(commentOpen))
 	end := bytes.Index(input[start+len(commentOpen):], commentClose)
 	return append(append([]byte{}, input[:start]...), input[start+len(commentOpen)+end+len(commentClose):]...)
+}
+
+const (
+	maxMarkdownEmbeds     = 1024
+	maxMarkdownEmbedBytes = 32 << 20
+)
+
+// Each occurrence pays for its source read and for any new output produced
+// during templating, conversion or assembly, including intermediate copies.
+type markdownEmbedBudget struct {
+	remainingEmbeds int
+	remainingBytes  int
+}
+
+func (b *markdownEmbedBudget) takeBytes(n int) error {
+	if b == nil { // The main page template runs outside embed expansion.
+		return nil
+	}
+	if n > b.remainingBytes {
+		return fmt.Errorf("markdown embed byte budget exceeded (limit %d MiB per page)", maxMarkdownEmbedBytes>>20)
+	}
+	b.remainingBytes -= n
+	return nil
+}
+
+type markdownEmbedBuffer struct {
+	buf    bytes.Buffer
+	budget *markdownEmbedBudget
+}
+
+func (b *markdownEmbedBuffer) Write(p []byte) (int, error) {
+	if err := b.budget.takeBytes(len(p)); err != nil {
+		return 0, err
+	}
+	return b.buf.Write(p)
+}
+
+func (b *markdownEmbedBuffer) WriteString(s string) (int, error) {
+	if err := b.budget.takeBytes(len(s)); err != nil {
+		return 0, err
+	}
+	return b.buf.WriteString(s)
 }
 
 type markdownSpan struct{ start, end int }
@@ -558,7 +601,7 @@ func markdownHTMLSpans(input []byte) ([]markdownSpan, error) {
 	return spans, err
 }
 
-func (gen *Generator) expandMarkdownEmbeds(input []byte, data *ZasData, base string, depth int, markdown bool) ([]byte, error) {
+func (gen *Generator) expandMarkdownEmbeds(input []byte, data *ZasData, base string, depth int, markdown bool, budget *markdownEmbedBudget) ([]byte, error) {
 	if depth >= maxEmbedDepth {
 		return nil, fmt.Errorf("embed nesting deeper than %d levels; check for a self- or mutually-embedding file", maxEmbedDepth)
 	}
@@ -571,6 +614,7 @@ func (gen *Generator) expandMarkdownEmbeds(input []byte, data *ZasData, base str
 		}
 	}
 	var replacements []markdownReplacement
+	checkedScope := false
 	for _, span := range spans {
 		z := html5.NewTokenizer(bytes.NewReader(input[span.start:span.end]))
 		offset := span.start
@@ -612,36 +656,56 @@ func (gen *Generator) expandMarkdownEmbeds(input []byte, data *ZasData, base str
 			if plugin == "markdown" && markdown && !standaloneMarkdownEmbed(input, start, end) {
 				return nil, errors.New("markdown embeds must occupy a standalone line")
 			}
-			if plugin == "markdown" && markdown && markdownScopedDefinitions(input) {
-				return nil, errors.New("markdown embeds alongside reference definitions or footnotes cannot preserve separate document scopes")
+			if budget.remainingEmbeds == 0 {
+				return nil, fmt.Errorf("markdown embed count budget exceeded (limit %d per page)", maxMarkdownEmbeds)
 			}
-			content, err := gen.markdownEmbed(src, plugin, data, base, depth+1)
+			budget.remainingEmbeds--
+			if plugin == "markdown" && markdown && !checkedScope {
+				if markdownScopedDefinitions(input) {
+					return nil, errors.New("markdown embeds alongside reference definitions or footnotes cannot preserve separate document scopes")
+				}
+				checkedScope = true
+			}
+			content, err := gen.markdownEmbed(src, plugin, data, base, depth+1, budget)
 			if err != nil {
 				return nil, err
 			}
 			if plugin == "markdown" && !markdown {
-				var converted bytes.Buffer
+				converted := markdownEmbedBuffer{budget: budget}
 				if err := markdownConverter.Convert(content, &converted); err != nil {
 					return nil, err
 				}
-				content = converted.Bytes()
+				content = converted.buf.Bytes()
 			}
 			replacements = append(replacements, markdownReplacement{markdownSpan{start, end}, content})
 		}
 	}
+	if len(replacements) == 0 && len(input) > 0 {
+		return input, nil
+	}
 	sort.Slice(replacements, func(i, j int) bool { return replacements[i].start < replacements[j].start })
-	var output bytes.Buffer
-	previous := 0
+	size, previous := len(input), 0
 	for _, replacement := range replacements {
 		if replacement.start < previous {
 			return nil, errors.New("overlapping markdown embed directives")
 		}
-		output.Write(input[previous:replacement.start])
-		output.Write(replacement.content)
+		size += len(replacement.content) - (replacement.end - replacement.start)
 		previous = replacement.end
 	}
-	output.Write(input[previous:])
-	return output.Bytes(), nil
+	if size == 0 {
+		return nil, nil // Preserve the absence of a twin for an empty body.
+	}
+	if err := budget.takeBytes(size); err != nil {
+		return nil, err
+	}
+	output := make([]byte, 0, size)
+	previous = 0
+	for _, replacement := range replacements {
+		output = append(output, input[previous:replacement.start]...)
+		output = append(output, replacement.content...)
+		previous = replacement.end
+	}
+	return append(output, input[previous:]...), nil
 }
 
 func standaloneMarkdownEmbed(input []byte, start, end int) bool {
@@ -653,7 +717,7 @@ func standaloneMarkdownEmbed(input []byte, start, end int) bool {
 	return len(bytes.TrimSpace(input[lineStart:start])) == 0 && len(bytes.TrimSpace(input[end:end+lineEnd])) == 0
 }
 
-func (gen *Generator) markdownEmbed(src, plugin string, data *ZasData, base string, depth int) ([]byte, error) {
+func (gen *Generator) markdownEmbed(src, plugin string, data *ZasData, base string, depth int, budget *markdownEmbedBudget) ([]byte, error) {
 	resolved, err := gen.resolveEmbedSrc(base, src)
 	if err != nil {
 		return nil, err
@@ -673,11 +737,21 @@ func (gen *Generator) markdownEmbed(src, plugin string, data *ZasData, base stri
 	if !pathWithin(root, resolved) {
 		return nil, fmt.Errorf("embed src %q escapes the site root through a symlink", src)
 	}
-	input, err := os.ReadFile(resolved)
+	file, err := os.Open(resolved)
 	if err != nil {
 		return nil, err
 	}
-	input, err = executeMarkdownTemplate(input, data)
+	// Read one byte beyond the remaining budget to distinguish an exact fit
+	// from a truncated source, even if the file changes while being read.
+	input, err := io.ReadAll(io.LimitReader(file, int64(budget.remainingBytes)+1))
+	_ = file.Close()
+	if err != nil {
+		return nil, err
+	}
+	if err := budget.takeBytes(len(input)); err != nil {
+		return nil, err
+	}
+	input, err = executeMarkdownTemplate(input, data, budget)
 	if err != nil {
 		return nil, err
 	}
@@ -686,9 +760,9 @@ func (gen *Generator) markdownEmbed(src, plugin string, data *ZasData, base stri
 		return nil, errors.New("embedded markdown reference definitions or footnotes cannot preserve separate document scopes")
 	}
 	if plugin == "plain" {
-		return []byte(escapePlainMarkdown(string(input))), nil
+		return escapePlainMarkdown(string(input), budget)
 	}
-	input, err = gen.expandMarkdownEmbeds(input, data, filepath.Dir(resolved), depth, plugin == "markdown")
+	input, err = gen.expandMarkdownEmbeds(input, data, filepath.Dir(resolved), depth, plugin == "markdown", budget)
 	if err != nil || plugin == "markdown" {
 		return input, err
 	}
@@ -698,24 +772,34 @@ func (gen *Generator) markdownEmbed(src, plugin string, data *ZasData, base stri
 	if err != nil {
 		return nil, err
 	}
-	body, err := doc.Find(atom.Body.String()).Html()
-	return []byte(body), err
+	output := markdownEmbedBuffer{budget: budget}
+	// Match goquery's Html method: serialize the first body's children.
+	if bodies := doc.Find(atom.Body.String()).Nodes; len(bodies) > 0 {
+		for child := bodies[0].FirstChild; child != nil; child = child.NextSibling {
+			if err := html5.Render(&output, child); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return output.buf.Bytes(), nil
 }
 
 // Entities prevent plain-text Markdown punctuation/newlines from turning
 // into new formatting, without adding a wrapper to the rendered HTML.
-func escapePlainMarkdown(input string) string {
-	var output strings.Builder
+func escapePlainMarkdown(input string, budget *markdownEmbedBudget) ([]byte, error) {
+	output := markdownEmbedBuffer{budget: budget}
 	for _, char := range input {
+		var escaped string
 		if strings.ContainsRune("\\`*_{}[]()#+-.!|~\n\r", char) {
-			output.WriteString("&#")
-			output.WriteString(strconv.FormatInt(int64(char), 10))
-			output.WriteByte(';')
+			escaped = "&#" + strconv.FormatInt(int64(char), 10) + ";"
 		} else {
-			output.WriteString(html.EscapeString(string(char)))
+			escaped = html.EscapeString(string(char))
+		}
+		if _, err := output.WriteString(escaped); err != nil {
+			return nil, err
 		}
 	}
-	return output.String()
+	return output.buf.Bytes(), nil
 }
 
 func markdownScopedDefinitions(input []byte) bool {
