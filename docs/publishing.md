@@ -67,7 +67,15 @@ site:
 
 `section/index.md` produces both `section/index.html` and `section/index.md` in deploy. `contact.md` produces `contact.html` and `contact.md`. HTML source pages do not receive automatic Markdown conversions.
 
-The twin contains the post-template Markdown body, with leading configuration comments removed and without the shared HTML layout. Template values are expanded once before Markdown parsing. This is an opt-in change in rendering order from the legacy path; template values containing Markdown participate in Markdown rendering.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:bf1bae66ad8b98dc65325907e1050e44f76317332cf216c124ff154c6b355d1e -->
+
+A twin contains the Markdown body after template expansion. Zas removes the leading configuration comment and leaves out the shared HTML layout. It expands template values once, before parsing the Markdown, so values can supply Markdown formatting.
+
+Each twin allows up to 1,024 built-in embed occurrences and a cumulative 32 MiB for embed source reads, template and format conversion output, and assembly. Repeated references and intermediate output count toward these limits. If either limit is exceeded, generation reports an error for that page.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 `publish: false`, `draft: true` and page-level `publish_markdown: false` suppress twins. With `template: false`, literal template actions are intentionally preserved in both formats. Unsupported external content plugins fail with opt-out guidance before execution; the ordinary HTML layout pass can still contain permitted plugins.
 

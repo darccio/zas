@@ -308,6 +308,50 @@ func TestMarkdownOutputEmbedContainmentAndDepth(t *testing.T) {
 	}
 }
 
+func TestMarkdownOutputEmbedBudgets(t *testing.T) {
+	newTestSite(t, "markdown-output")
+	gen := &Generator{Config: ConfigSection{"mimetypes": ConfigSection{
+		"text/markdown": "markdown",
+		"text/plain":    "plain",
+		"text/html":     "html",
+	}}}
+	const (
+		branch = "<embed src=\"branch.md\" type=\"text/markdown\">\n"
+		leaf   = "<embed src=\"leaf.txt\" type=\"text/plain\">\n"
+	)
+	writeMarkdownTestFile(t, "branch.md", leaf)
+	writeMarkdownTestFile(t, "leaf.txt", "*")
+	const templated = `{{"rendered"}}`
+	writeMarkdownTestFile(t, "templated.txt", templated)
+	writeMarkdownTestFile(t, "snippet.html", "<p>Hi</p>")
+	for _, tc := range []struct {
+		name, input, wantErr string
+		embeds, bytes        int
+	}{
+		{"sibling occurrences share count", branch + branch, "count budget", 3, 1024},
+		{"exact count", branch + branch, "", 4, 1024},
+		{"source read", branch, "byte budget", 4, len(leaf) - 1},
+		{"template output", `<embed src="templated.txt" type="text/plain">`, "byte budget", 4, len(templated) + 1},
+		{"HTML serialization", `<embed src="snippet.html" type="text/html">`, "byte budget", 4, len("<p>Hi</p>") + 1},
+		{"plain escaping", leaf, "byte budget", 4, 5}, // One source byte and a five-byte entity.
+		{"assembled output", leaf, "byte budget", 4, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			budget := markdownEmbedBudget{remainingEmbeds: tc.embeds, remainingBytes: tc.bytes}
+			output, err := gen.expandMarkdownEmbeds([]byte(tc.input), &ZasData{}, ".", 0, true, &budget)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) || output != nil {
+					t.Fatalf("output = %q, error = %v; want no output and a %s error", output, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || strings.Count(string(output), "&#42;") != 2 {
+				t.Fatalf("output = %q, error = %v; want two copies of the escaped leaf", output, err)
+			}
+		})
+	}
+}
+
 func TestMarkdownOutputFullRebuildCleansOrdinaryOutputs(t *testing.T) {
 	newTestSite(t, "markdown-output")
 	writeMarkdownTestFile(t, "asset.txt", "Asset\n")
