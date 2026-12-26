@@ -8,6 +8,7 @@ template: false
 # Configuration
 
 Zas reads `.zas/config.yml`. You can keep the defaults and add only the settings your site needs.
+The file can be at most 1 MiB, and each YAML mapping can contain at most 256 keys.
 
 ```yaml
 zas:

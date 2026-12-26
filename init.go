@@ -20,6 +20,7 @@ package zas
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -42,17 +43,42 @@ import (
 // fallback below covers a section that arrives some other way.)
 type ConfigSection map[string]interface{}
 
+const (
+	maxConfigBytes       = 1 << 20 // 1 MiB
+	maxConfigMappingKeys = 256
+)
+
 // NewConfig loads ConfigFile (as defined in constants.go).
-// It must be a YAML file.
+// It must be a YAML file of at most 1 MiB, with at most 256 keys per mapping.
 func NewConfig() (ConfigSection, error) {
-	data, err := os.ReadFile(ConfigFile)
+	file, err := os.Open(ConfigFile)
 	if err != nil {
 		return nil, err
 	}
-
-	var config ConfigSection
-	if err = yaml.Unmarshal(data, &config); err != nil {
+	data, err := io.ReadAll(io.LimitReader(file, maxConfigBytes+1))
+	_ = file.Close()
+	if err != nil {
 		return nil, err
+	}
+	if len(data) > maxConfigBytes {
+		return nil, fmt.Errorf("%s exceeds %d bytes", ConfigFile, maxConfigBytes)
+	}
+
+	// Parsing into a Node does not run the decoder's pairwise mapping-key
+	// checks. Reject duplicates and bound the remaining comparisons before
+	// decoding into application values.
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return nil, err
+	}
+	if err := validateConfigNode(&doc); err != nil {
+		return nil, err
+	}
+	var config ConfigSection
+	if doc.Kind != 0 {
+		if err := doc.Decode(&config); err != nil {
+			return nil, err
+		}
 	}
 	if config == nil {
 		config = ConfigSection{}
@@ -83,6 +109,36 @@ func NewConfig() (ConfigSection, error) {
 	}
 
 	return config, nil
+}
+
+func validateConfigNode(node *yaml.Node) error {
+	if node.Kind == yaml.MappingNode {
+		if len(node.Content)/2 > maxConfigMappingKeys {
+			return fmt.Errorf("%s: line %d: mapping exceeds %d keys", ConfigFile, node.Line, maxConfigMappingKeys)
+		}
+		// Match the pinned decoder's key comparison (kind and raw value).
+		type keyID struct {
+			kind  yaml.Kind
+			value string
+		}
+		seen := make(map[keyID]int, len(node.Content)/2)
+		for i := 0; i < len(node.Content); i += 2 {
+			key := node.Content[i]
+			id := keyID{key.Kind, key.Value}
+			if line, ok := seen[id]; ok {
+				return fmt.Errorf("%s: line %d: duplicate mapping key first defined at line %d", ConfigFile, key.Line, line)
+			}
+			seen[id] = key.Line
+		}
+	}
+	// Anchor definitions are already in Content. Following alias pointers
+	// would revisit those nodes and could introduce cycles.
+	for _, child := range node.Content {
+		if err := validateConfigNode(child); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // NewI18n loads I18nFile (as defined in constants.go).

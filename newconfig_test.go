@@ -20,8 +20,81 @@ package zas
 
 import (
 	"os"
+	"strconv"
+	"strings"
 	"testing"
 )
+
+func TestNewConfigRejectsDuplicateKeys(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.Mkdir(Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	data := "custom:\n  - name: first\n    name: second\n    name: third\n"
+	if err := os.WriteFile(ConfigFile, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := NewConfig()
+	want := ConfigFile + ": line 3: duplicate mapping key first defined at line 2"
+	if cfg != nil || err == nil || err.Error() != want {
+		t.Fatalf("NewConfig() = (%v, %v), want (nil, %q)", cfg, err, want)
+	}
+}
+
+func TestNewConfigLimits(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.Mkdir(Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var mapping strings.Builder
+	mapping.WriteString("custom:\n")
+	for i := range maxConfigMappingKeys {
+		mapping.WriteString("  key" + strconv.Itoa(i) + ": true\n")
+	}
+	for _, tc := range []struct {
+		name string
+		data string
+		want string
+	}{
+		{"at file limit", "#" + strings.Repeat(" ", maxConfigBytes-1), ""},
+		{"over file limit", "#" + strings.Repeat(" ", maxConfigBytes), "exceeds " + strconv.Itoa(maxConfigBytes) + " bytes"},
+		{"at mapping limit", mapping.String(), ""},
+		{"over mapping limit", mapping.String() + "  extra: true\n", "mapping exceeds " + strconv.Itoa(maxConfigMappingKeys) + " keys"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(ConfigFile, []byte(tc.data), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := NewConfig()
+			if tc.want == "" {
+				if cfg == nil || err != nil {
+					t.Fatalf("NewConfig() = (%v, %v), want a configuration", cfg, err)
+				}
+			} else if cfg != nil || err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("NewConfig() = (%v, %v), want (nil, error containing %q)", cfg, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestNewConfigPreservesMergeOverrides(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.Mkdir(Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	data := "shared: &shared\n  name: shared\n  region: global\ncustom:\n  <<: *shared\n  name: custom\n"
+	if err := os.WriteFile(ConfigFile, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := NewConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	custom := cfg.GetSection("custom")
+	if custom.GetString("name") != "custom" || custom.GetString("region") != "global" {
+		t.Fatalf("custom = %v, want the override and inherited value", custom)
+	}
+}
 
 // mergo.Merge only recursively merges a nested map's own keys when dst
 // already has a real (even if empty) map value to merge into. If a whole
