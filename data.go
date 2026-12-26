@@ -85,6 +85,7 @@ type ZasData struct {
 	// Tracks embed nesting depth for this render, guarding against a self-
 	// or mutually-embedding file recursing without bound.
 	embedDepth int
+	embeds     embedBudget
 	// Directory (relative to the site root, or absolute once a nested embed
 	// has narrowed it further) that the next <embed src="..."> encountered
 	// in this page's own body should resolve against. NewZasData seeds this

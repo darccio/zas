@@ -454,7 +454,7 @@ func (gen *Generator) renderMarkdownTwin(path string, input []byte) error {
 	if title, ok := leadingH1Text(preview.Bytes()); ok {
 		data.FirstTitle = title
 	}
-	processed, err := executeMarkdownTemplate(input, &data)
+	processed, err := executeMarkdownTemplate(input, &data, nil)
 	if err != nil {
 		return err
 	}
@@ -488,13 +488,17 @@ func (gen *Generator) renderMarkdownTwin(path string, input []byte) error {
 		converted.Write(comment)
 		converted.WriteString("-->\n")
 	}
-	if err := markdownConverter.Convert(body, &converted); err != nil {
+	if data.embeds.operations > 0 {
+		if err := convertEmbedMarkdown(body, &converted, &data.embeds); err != nil {
+			return err
+		}
+	} else if err := markdownConverter.Convert(body, &converted); err != nil {
 		return err
 	}
 	return gen.renderPrepared(path, converted.Bytes(), &data)
 }
 
-func executeMarkdownTemplate(input []byte, data *ZasData) ([]byte, error) {
+func executeMarkdownTemplate(input []byte, data *ZasData, budget *embedBudget) ([]byte, error) {
 	if pageOptsOutOfTemplating(input) || !bytes.Contains(input, templateActionOpen) {
 		return input, nil
 	}
@@ -503,7 +507,11 @@ func executeMarkdownTemplate(input []byte, data *ZasData) ([]byte, error) {
 		return nil, err
 	}
 	var output bytes.Buffer
-	if err := parsed.Execute(&output, data); err != nil {
+	var w io.Writer = &output
+	if budget != nil {
+		w = &embedWriter{budget: budget, writer: w}
+	}
+	if err := parsed.Execute(w, data); err != nil {
 		return nil, err
 	}
 	if bytes.Contains(output.Bytes(), templateActionOpen) {
@@ -570,6 +578,7 @@ func (gen *Generator) expandMarkdownEmbeds(input []byte, data *ZasData, base str
 			return nil, err
 		}
 	}
+	hasScopedDefinitions := sync.OnceValue(func() bool { return markdownScopedDefinitions(input) })
 	var replacements []markdownReplacement
 	for _, span := range spans {
 		z := html5.NewTokenizer(bytes.NewReader(input[span.start:span.end]))
@@ -612,8 +621,11 @@ func (gen *Generator) expandMarkdownEmbeds(input []byte, data *ZasData, base str
 			if plugin == "markdown" && markdown && !standaloneMarkdownEmbed(input, start, end) {
 				return nil, errors.New("markdown embeds must occupy a standalone line")
 			}
-			if plugin == "markdown" && markdown && markdownScopedDefinitions(input) {
+			if plugin == "markdown" && markdown && hasScopedDefinitions() {
 				return nil, errors.New("markdown embeds alongside reference definitions or footnotes cannot preserve separate document scopes")
+			}
+			if err := data.embeds.begin(); err != nil {
+				return nil, err
 			}
 			content, err := gen.markdownEmbed(src, plugin, data, base, depth+1)
 			if err != nil {
@@ -621,10 +633,13 @@ func (gen *Generator) expandMarkdownEmbeds(input []byte, data *ZasData, base str
 			}
 			if plugin == "markdown" && !markdown {
 				var converted bytes.Buffer
-				if err := markdownConverter.Convert(content, &converted); err != nil {
+				if err := convertEmbedMarkdown(content, &converted, &data.embeds); err != nil {
 					return nil, err
 				}
 				content = converted.Bytes()
+			}
+			if err := data.embeds.charge(len(content)); err != nil {
+				return nil, err
 			}
 			replacements = append(replacements, markdownReplacement{markdownSpan{start, end}, content})
 		}
@@ -673,11 +688,11 @@ func (gen *Generator) markdownEmbed(src, plugin string, data *ZasData, base stri
 	if !pathWithin(root, resolved) {
 		return nil, fmt.Errorf("embed src %q escapes the site root through a symlink", src)
 	}
-	input, err := os.ReadFile(resolved)
+	input, err := data.embeds.readFile(resolved)
 	if err != nil {
 		return nil, err
 	}
-	input, err = executeMarkdownTemplate(input, data)
+	input, err = executeMarkdownTemplate(input, data, &data.embeds)
 	if err != nil {
 		return nil, err
 	}
@@ -686,7 +701,7 @@ func (gen *Generator) markdownEmbed(src, plugin string, data *ZasData, base stri
 		return nil, errors.New("embedded markdown reference definitions or footnotes cannot preserve separate document scopes")
 	}
 	if plugin == "plain" {
-		return []byte(escapePlainMarkdown(string(input))), nil
+		return escapePlainMarkdown(input, &data.embeds)
 	}
 	input, err = gen.expandMarkdownEmbeds(input, data, filepath.Dir(resolved), depth, plugin == "markdown")
 	if err != nil || plugin == "markdown" {
@@ -698,24 +713,31 @@ func (gen *Generator) markdownEmbed(src, plugin string, data *ZasData, base stri
 	if err != nil {
 		return nil, err
 	}
-	body, err := doc.Find(atom.Body.String()).Html()
-	return []byte(body), err
+	var body bytes.Buffer
+	w := &embedWriter{budget: &data.embeds, writer: &body}
+	for _, node := range doc.Find(atom.Body.String()).Contents().Nodes {
+		if err := html5.Render(w, node); err != nil {
+			return nil, err
+		}
+	}
+	return body.Bytes(), nil
 }
 
 // Entities prevent plain-text Markdown punctuation/newlines from turning
 // into new formatting, without adding a wrapper to the rendered HTML.
-func escapePlainMarkdown(input string) string {
+func escapePlainMarkdown(input []byte, budget *embedBudget) ([]byte, error) {
 	var output strings.Builder
-	for _, char := range input {
+	for _, char := range string(input) {
+		escaped := html.EscapeString(string(char))
 		if strings.ContainsRune("\\`*_{}[]()#+-.!|~\n\r", char) {
-			output.WriteString("&#")
-			output.WriteString(strconv.FormatInt(int64(char), 10))
-			output.WriteByte(';')
-		} else {
-			output.WriteString(html.EscapeString(string(char)))
+			escaped = "&#" + strconv.FormatInt(int64(char), 10) + ";"
 		}
+		if err := budget.charge(len(escaped)); err != nil {
+			return nil, err
+		}
+		output.WriteString(escaped)
 	}
-	return output.String()
+	return []byte(output.String()), nil
 }
 
 func markdownScopedDefinitions(input []byte) bool {
