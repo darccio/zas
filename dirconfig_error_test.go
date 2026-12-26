@@ -92,3 +92,40 @@ func TestGenerateReportsMalformedDirectoryConfig(t *testing.T) {
 		t.Fatalf("sub/page.html = %q, want it NOT to have picked up sub/'s (unparseable) language", out)
 	}
 }
+
+func TestLoadZasDirectoryConfigSymlinkContainment(t *testing.T) {
+	base := t.TempDir()
+	site := filepath.Join(base, "site")
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(os.MkdirAll(filepath.Join(site, "sub"), 0o755))
+	must(os.WriteFile(filepath.Join(base, "outside.yml"), []byte("language: outside\n"), 0o644))
+	must(os.WriteFile(filepath.Join(site, DirConfigFile), []byte("language: parent\n"), 0o644))
+	must(os.WriteFile(filepath.Join(site, "shared.yml"), []byte("language: shared\n"), 0o644))
+	t.Chdir(site)
+
+	link := filepath.Join("sub", DirConfigFile)
+	must(os.Symlink(filepath.Join("..", "..", "outside.yml"), link))
+	page := filepath.Join("sub", "page.html")
+	gen := &Generator{}
+	if entry, err := gen.resolveDirConfig(page); err != nil {
+		t.Fatal(err)
+	} else if got := entry.config.GetString("language"); got != "parent" || entry.dir != "." {
+		t.Fatalf("directory config = %q from %q, want parent config from the site root", got, entry.dir)
+	}
+
+	must(os.Remove(link))
+	must(os.Symlink(filepath.Join("..", "shared.yml"), link))
+	gen = &Generator{}
+	info, err := os.Stat("shared.yml")
+	must(err)
+	cfg, mtime, err := gen.loadZasDirectoryConfig(page)
+	must(err)
+	if got := cfg.GetString("language"); got != "shared" || !mtime.Equal(info.ModTime()) {
+		t.Fatalf("config = %q at %v, want shared config at %v", got, mtime, info.ModTime())
+	}
+}
