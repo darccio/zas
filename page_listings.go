@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/PuerkitoBio/goquery"
-	yaml "go.yaml.in/yaml/v3"
 )
 
 // PageSummary contains static source metadata, without rendering the page.
@@ -260,10 +259,14 @@ func (gen *Generator) staticPageSummary(source string, input []byte) (PageSummar
 		comment = pageConfigComment(doc)
 	}
 	var page map[interface{}]interface{}
-	if err := yaml.Unmarshal(comment, &page); err != nil {
+	if err := decodePageConfig(comment, &page); err != nil {
 		return summary, false, fmt.Errorf("requires a static leading YAML map: %w", err)
 	}
-	templated := !pageOptsOutOfTemplating(templateInput)
+	optedOut, err := pageOptsOutOfTemplating(templateInput)
+	if err != nil {
+		return summary, false, err
+	}
+	templated := !optedOut
 	if templated {
 		// Even an action inside a YAML comment can emit a newline and
 		// introduce publish/draft keys. Require the whole config comment

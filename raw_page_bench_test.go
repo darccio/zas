@@ -69,7 +69,7 @@ func BenchmarkPageOptsOutOfTemplating(b *testing.B) {
 		b.Run(tt.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				pageOptsOutOfTemplating(in)
+				_, _ = pageOptsOutOfTemplating(in)
 			}
 		})
 	}
