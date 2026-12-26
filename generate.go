@@ -19,6 +19,7 @@
 package zas
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
@@ -437,6 +438,77 @@ func (gen *Generator) Generate(_ string, data *ZasData) (err error) {
 // goroutine's stack is exhausted.
 const maxEmbedDepth = 20
 
+// Limit cumulative work across sibling embeds and all passes of one page.
+const (
+	maxEmbedExpansions  = 1024
+	maxEmbedInputBytes  = 16 << 20
+	maxEmbedOutputBytes = 16 << 20
+)
+
+type embedBudget struct {
+	expansions  int
+	inputBytes  int
+	outputBytes int
+}
+
+func (b *embedBudget) read(path string) ([]byte, error) {
+	if b.expansions >= maxEmbedExpansions {
+		return nil, fmt.Errorf("embed expansion limit exceeded (%d per page)", maxEmbedExpansions)
+	}
+	remaining := maxEmbedInputBytes - b.inputBytes
+	if remaining == 0 {
+		return nil, fmt.Errorf("embed input limit exceeded (%d bytes per page)", maxEmbedInputBytes)
+	}
+	b.expansions++
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	input, err := io.ReadAll(io.LimitReader(f, int64(remaining)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(input) > remaining {
+		return nil, fmt.Errorf("embed input limit exceeded (%d bytes per page): %q", maxEmbedInputBytes, path)
+	}
+	b.inputBytes += len(input)
+	return input, nil
+}
+
+// Charge intermediate conversions and each insertion, so rebuilding a
+// nested fragment cannot repeatedly materialize an unbudgeted result.
+type embedOutputWriter struct {
+	budget *embedBudget
+	dest   io.Writer
+}
+
+func (w embedOutputWriter) Write(p []byte) (int, error) {
+	if len(p) > maxEmbedOutputBytes-w.budget.outputBytes {
+		return 0, fmt.Errorf("embed output limit exceeded (%d bytes per page)", maxEmbedOutputBytes)
+	}
+	n, err := w.dest.Write(p)
+	w.budget.outputBytes += n
+	return n, err
+}
+
+func renderEmbedNodes(w io.Writer, nodes []*html5.Node) error {
+	buffered := bufio.NewWriter(w)
+	for _, node := range nodes {
+		if err := html5.Render(buffered, node); err != nil {
+			return err
+		}
+	}
+	return buffered.Flush()
+}
+
+func checkEmbedDepth(depth int) error {
+	if depth >= maxEmbedDepth {
+		return fmt.Errorf("embed nesting deeper than %d levels; check for a self- or mutually-embedding file", maxEmbedDepth)
+	}
+	return nil
+}
+
 // headFate says whether the <head> of the document being parsed survives
 // into deployed output. Only Generate's pass renders a whole assembled
 // page; render's own pass, and every embed handler, only ever keeps a
@@ -455,8 +527,8 @@ const (
 )
 
 func (gen *Generator) parseAndReplace(processed io.Reader, data *ZasData, head headFate) (doc *goquery.Document, err error) {
-	if data.embedDepth >= maxEmbedDepth {
-		return nil, fmt.Errorf("embed nesting deeper than %d levels; check for a self- or mutually-embedding file", maxEmbedDepth)
+	if err := checkEmbedDepth(data.embedDepth); err != nil {
+		return nil, err
 	}
 	data.embedDepth++
 	defer func() { data.embedDepth-- }()
@@ -1384,9 +1456,8 @@ func (gen *Generator) renderPrepared(path string, input []byte, data *ZasData) (
 		// ever makes sense embedded into another page via <embed>. The file
 		// is still fully parsed above (so its own template/embeds/page
 		// config all work exactly as before) and stays fully readable and
-		// processable when pulled in elsewhere: Markdown/Plain/Html read
-		// and process the target file directly via os.ReadFile and
-		// resolveEmbedSrc, independent of this decision.
+		// processable when pulled in elsewhere: the built-in handlers
+		// resolve and read their targets independently of this decision.
 		//
 		// The flag only lives inside the page's own content, so walk can't
 		// know about it before render parses this far - meaning an
@@ -1633,12 +1704,15 @@ func (gen *Generator) markdown(e *goquery.Selection, _ *goquery.Document, data *
 		if err != nil {
 			return err
 		}
-		mdInput, err := os.ReadFile(resolved)
+		if err := checkEmbedDepth(data.embedDepth); err != nil {
+			return err
+		}
+		mdInput, err := data.embedBudget.read(resolved)
 		if err != nil {
 			return err
 		}
 		var b bytes.Buffer
-		if err := markdownConverter.Convert(mdInput, &b); err != nil {
+		if err := markdownConverter.Convert(mdInput, embedOutputWriter{&data.embedBudget, &b}); err != nil {
 			return err
 		}
 		// Any <embed> inside the file just read resolves relative to that
@@ -1660,7 +1734,7 @@ func (gen *Generator) markdown(e *goquery.Selection, _ *goquery.Document, data *
 		// - an embed anywhere else (e.g. written directly into layout.html)
 		// has no further parse to hide behind, so the nesting survived into
 		// deployed output.
-		e.ReplaceWithSelection(mdDoc.Find(atom.Body.String()).Contents())
+		return replaceWithEmbedBody(e, mdDoc, data)
 	}
 	return
 }
@@ -1672,8 +1746,7 @@ func (gen *Generator) plain(e *goquery.Selection, _ *goquery.Document, data *Zas
 		if err != nil {
 			return err
 		}
-		var input []byte
-		input, err = os.ReadFile(resolved)
+		input, err := data.embedBudget.read(resolved)
 		if err != nil {
 			return err
 		}
@@ -1683,10 +1756,14 @@ func (gen *Generator) plain(e *goquery.Selection, _ *goquery.Document, data *Zas
 			return err
 		}
 		var processed bytes.Buffer
-		if err = template.Execute(&processed, data); err != nil {
+		if err = template.Execute(embedOutputWriter{&data.embedBudget, &processed}, data); err != nil {
 			return err
 		}
-		e.ReplaceWithNodes(&html5.Node{Type: html5.TextNode, Data: processed.String()})
+		node := &html5.Node{Type: html5.TextNode, Data: processed.String()}
+		if err := html5.Render(embedOutputWriter{&data.embedBudget, io.Discard}, node); err != nil {
+			return err
+		}
+		e.ReplaceWithNodes(node)
 	}
 	return
 }
@@ -1698,8 +1775,10 @@ func (gen *Generator) html(e *goquery.Selection, _ *goquery.Document, data *ZasD
 		if err != nil {
 			return err
 		}
-		var input []byte
-		input, err = os.ReadFile(resolved)
+		if err := checkEmbedDepth(data.embedDepth); err != nil {
+			return err
+		}
+		input, err := data.embedBudget.read(resolved)
 		if err != nil {
 			return err
 		}
@@ -1722,9 +1801,18 @@ func (gen *Generator) html(e *goquery.Selection, _ *goquery.Document, data *ZasD
 		// principled place in the host page to merge title/meta/style tags
 		// from an arbitrary embed point, and the host page's own <head> is
 		// long since rendered and gone by the time an embed resolves.
-		e.ReplaceWithSelection(htmlDoc.Find(atom.Body.String()).Contents())
+		return replaceWithEmbedBody(e, htmlDoc, data)
 	}
 	return
+}
+
+func replaceWithEmbedBody(e *goquery.Selection, doc *goquery.Document, data *ZasData) error {
+	body := doc.Find(atom.Body.String()).Contents()
+	if err := renderEmbedNodes(embedOutputWriter{&data.embedBudget, io.Discard}, body.Nodes); err != nil {
+		return err
+	}
+	e.ReplaceWithSelection(body)
+	return nil
 }
 
 // embedPlugin returns the built-in embed handler named by name (the

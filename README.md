@@ -576,6 +576,12 @@ An `<embed>`'s `src` written inside a page's own body resolves relative to that 
 
 Note that this is specific to Zas's own built-in embed handlers (`Markdown`, `Plain`, `Html` - the ones `mimetypes:` maps a `text/*` type to by default). An `mzs*` MIME type plugin (see "MIME type plugins" above) still receives its `src` argument exactly as written in `<embed src="...">`, with no resolution applied at all - the plugin decides for itself how to interpret it.
 
+Built-in embeds share per-page limits across the page body, optional Markdown
+output, and layout: 1,024 expansions, 16 MiB of target reads, and 16 MiB of
+generated embed content. Repeated targets count each time, and intermediate
+conversions and nested insertions count toward the output limit. Exceeding
+a limit stops rendering that page with an error.
+
 #### A note on output vs. source
 
 Every page goes through Zas's HTML5 parser twice: once on its own, to extract its body and settings, and once more after the layout wraps it, so any `<embed>` in the layout itself gets its turn too. Both passes re-serialize what they parse, and HTML5's parser is lenient by design - it repairs markup as it goes rather than rejecting it - so deployed output can differ mechanically from what you wrote: attributes get quoted, tag names get lowercased, void elements like `<img>`/`<br>` get self-closed, stray `&` characters get entity-escaped. Nothing is lost, and this is also why the embed mechanism above can splice arbitrary snippets together reliably - but don't expect deployed HTML to be a byte-for-byte copy of your source.
