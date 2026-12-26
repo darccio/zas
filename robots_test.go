@@ -2,9 +2,34 @@ package zas
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestReadDeployRobotsRejectsNonRegularEntries(t *testing.T) {
+	t.Run("symlink within deploy", func(t *testing.T) {
+		deploy := t.TempDir()
+		if err := os.WriteFile(filepath.Join(deploy, "policy.txt"), []byte(minimalRobotsTxt), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("policy.txt", filepath.Join(deploy, robotsFileName)); err != nil {
+			t.Fatal(err)
+		}
+		if content, err := readDeployRobots(deploy); err == nil || content != nil {
+			t.Fatalf("readDeployRobots() = %q, %v; want no content and an error for a symlink", content, err)
+		}
+	})
+	t.Run("directory", func(t *testing.T) {
+		deploy := t.TempDir()
+		if err := os.Mkdir(filepath.Join(deploy, robotsFileName), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if content, err := readDeployRobots(deploy); err == nil || content != nil {
+			t.Fatalf("readDeployRobots() = %q, %v; want no content and an error for a directory", content, err)
+		}
+	})
+}
 
 func TestGenerateRobotsSynthesizedWhenMissing(t *testing.T) {
 	newTestSite(t, "sitemap-site")
