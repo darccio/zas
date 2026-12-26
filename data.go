@@ -84,7 +84,8 @@ type ZasData struct {
 	bodyAttrs map[string]string
 	// Tracks embed nesting depth for this render, guarding against a self-
 	// or mutually-embedding file recursing without bound.
-	embedDepth int
+	embedDepth  int
+	embedBudget embedBudget // shared by the body, Markdown twin, and layout
 	// Directory (relative to the site root, or absolute once a nested embed
 	// has narrowed it further) that the next <embed src="..."> encountered
 	// in this page's own body should resolve against. NewZasData seeds this
