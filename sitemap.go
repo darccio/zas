@@ -174,6 +174,7 @@ func (gen *Generator) collectSitemapEntries() ([]*sitemapEntry, error) {
 	baseurl := gen.Config.GetSection("site").GetString("baseurl")
 	deployPath := gen.GetDeployPath()
 	gitAvailable := gen.sitemapGitAvailable()
+	sourceNames := make(sitemapSourceNames)
 	var entries []*sitemapEntry
 	walkFn := func(path string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -183,7 +184,7 @@ func (gen *Generator) collectSitemapEntries() ([]*sitemapEntry, error) {
 			return nil
 		}
 		deployRelPath := filepath.ToSlash(strings.TrimPrefix(strings.TrimPrefix(path, deployPath), string(filepath.Separator)))
-		sourcePath := gen.resolveSitemapSourcePath(path)
+		sourcePath := gen.resolveSitemapSourcePath(path, sourceNames)
 		entry := &sitemapEntry{
 			deployRelPath: deployRelPath,
 			sourcePath:    sourcePath,
@@ -216,7 +217,7 @@ func (gen *Generator) collectSitemapEntries() ([]*sitemapEntry, error) {
 // directory scan if a plain os.Stat for the guessed ".md" name doesn't
 // find it. Returns "" if neither the ".html" source nor any case variant
 // of the ".md" guess actually exists.
-func (gen *Generator) resolveSitemapSourcePath(deployPath string) string {
+func (gen *Generator) resolveSitemapSourcePath(deployPath string, sourceNames sitemapSourceNames) string {
 	sourcePath := "." + strings.TrimPrefix(deployPath, gen.GetDeployPath())
 	if _, err := os.Stat(sourcePath); err == nil {
 		return sourcePath
@@ -225,35 +226,35 @@ func (gen *Generator) resolveSitemapSourcePath(deployPath string) string {
 	if _, err := os.Stat(mdGuess); err == nil {
 		return mdGuess
 	}
-	if actual, ok := findFoldedName(mdGuess); ok {
-		return actual
-	}
-	return ""
+	return sourceNames.findFoldedName(mdGuess)
 }
 
-// findFoldedName looks for a file in name's directory whose name matches
-// name's basename case-insensitively, returning its real, on-disk name and
-// casing. Unlike Generator.existsFold (which only remembers *whether* a
-// lowercased name exists, discarding the real casing - fine for reaper,
-// which never opens the file it's asking about), resolveSitemapSourcePath
-// needs an actually openable path, since sitemapPageMeta/sitemapLastmod go
-// on to read and stat it. This is its own small, uncached directory scan:
-// the sitemap pass runs once, sequentially, over the finished deploy tree,
-// so the rare case-mismatch this handles doesn't need the render path's
-// per-run cache.
-func findFoldedName(name string) (string, bool) {
+// sitemapSourceNames caches the real basenames by lowercased name, for each
+// directory that needs a fallback lookup during this sitemap collection.
+type sitemapSourceNames map[string]map[string]string
+
+func (cache sitemapSourceNames) findFoldedName(name string) string {
 	dir := filepath.Dir(name)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return "", false
-	}
-	target := strings.ToLower(filepath.Base(name))
-	for _, e := range entries {
-		if strings.ToLower(e.Name()) == target {
-			return filepath.Join(dir, e.Name()), true
+	names, cached := cache[dir]
+	if !cached {
+		if entries, err := os.ReadDir(dir); err == nil {
+			names = make(map[string]string, len(entries))
+			for _, e := range entries {
+				key := strings.ToLower(e.Name())
+				// ReadDir sorts by filename. Keep the first match, as
+				// the uncached lookup did for case collisions.
+				if _, exists := names[key]; !exists {
+					names[key] = e.Name()
+				}
+			}
 		}
+		// Also cache failed reads so a missing directory is only tried once.
+		cache[dir] = names
 	}
-	return "", false
+	if actual, ok := names[strings.ToLower(filepath.Base(name))]; ok {
+		return filepath.Join(dir, actual)
+	}
+	return ""
 }
 
 // writeSitemapXML writes the XML declaration followed by v's marshaled

@@ -3,6 +3,7 @@ package zas
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -105,5 +106,29 @@ func TestGitCommitDateUnknownSourceReturnsFalse(t *testing.T) {
 func TestSitemapLastmodOmittedWhenSourceUnavailable(t *testing.T) {
 	if got := sitemapLastmod("/nonexistent/path/does-not-exist.md", false); got != "" {
 		t.Fatalf("sitemapLastmod() = %q, want \"\" when neither git nor mtime are available", got)
+	}
+}
+
+func TestSitemapSourceNamesReuseDirectoryListing(t *testing.T) {
+	dir := t.TempDir()
+	first := filepath.Join(dir, "First.MD")
+	second := filepath.Join(dir, "Second.Md")
+	if err := os.WriteFile(first, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cache := make(sitemapSourceNames)
+	if got := cache.findFoldedName(filepath.Join(dir, "first.md")); got != first {
+		t.Fatalf("first lookup = %q, want %q", got, first)
+	}
+
+	if err := os.WriteFile(second, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	guess := filepath.Join(dir, "second.md")
+	if got := cache.findFoldedName(guess); got != "" {
+		t.Fatalf("same pass lookup = %q, want no match in the original listing", got)
+	}
+	if got := make(sitemapSourceNames).findFoldedName(guess); got != second {
+		t.Fatalf("fresh pass lookup = %q, want %q", got, second)
 	}
 }
