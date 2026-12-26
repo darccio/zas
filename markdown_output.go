@@ -491,7 +491,11 @@ func (gen *Generator) renderMarkdownTwin(path string, input []byte) error {
 	if err := markdownConverter.Convert(body, &converted); err != nil {
 		return err
 	}
-	return gen.renderPrepared(path, converted.Bytes(), &data)
+	doc, err := parseExpandedMarkdownHTML(&converted)
+	if err != nil {
+		return fmt.Errorf("markdown output: %w; set publish_markdown: false on this page to retain HTML-only rendering", err)
+	}
+	return gen.renderDocument(path, doc, &data)
 }
 
 func executeMarkdownTemplate(input []byte, data *ZasData) ([]byte, error) {
@@ -595,7 +599,7 @@ func (gen *Generator) expandMarkdownEmbeds(input []byte, data *ZasData, base str
 					attrs[attr.Key] = attr.Val
 				}
 			}
-			if token.DataAtom == atom.Script && strings.HasPrefix(strings.ToLower(strings.TrimSpace(attrs["type"])), "application/zas+") {
+			if token.DataAtom == atom.Script && strings.HasPrefix(strings.ToLower(strings.TrimSpace(attrs["type"])), scriptPluginType) {
 				return nil, errors.New("script plugins cannot be emitted faithfully as Markdown")
 			}
 			if token.DataAtom != atom.Embed {
@@ -658,22 +662,7 @@ func (gen *Generator) markdownEmbed(src, plugin string, data *ZasData, base stri
 	if err != nil {
 		return nil, err
 	}
-	resolved, err = filepath.EvalSymlinks(resolved)
-	if err != nil {
-		return nil, err
-	}
-	root, err := filepath.EvalSymlinks(".")
-	if err != nil {
-		return nil, err
-	}
-	root, err = filepath.Abs(root)
-	if err != nil {
-		return nil, err
-	}
-	if !pathWithin(root, resolved) {
-		return nil, fmt.Errorf("embed src %q escapes the site root through a symlink", src)
-	}
-	input, err := os.ReadFile(resolved)
+	input, target, err := readEmbedTarget(resolved)
 	if err != nil {
 		return nil, err
 	}
@@ -688,18 +677,40 @@ func (gen *Generator) markdownEmbed(src, plugin string, data *ZasData, base stri
 	if plugin == "plain" {
 		return []byte(escapePlainMarkdown(string(input))), nil
 	}
-	input, err = gen.expandMarkdownEmbeds(input, data, filepath.Dir(resolved), depth, plugin == "markdown")
+	input, err = gen.expandMarkdownEmbeds(input, data, filepath.Dir(target), depth, plugin == "markdown")
 	if err != nil || plugin == "markdown" {
 		return input, err
 	}
 	// HTML partials remain raw HTML in the twin; like legacy HTML embeds,
-	// only the body survives. Directives were resolved before parsing.
-	doc, err := goquery.NewDocumentFromReader(bytes.NewReader(input))
+	// only the body survives.
+	doc, err := parseExpandedMarkdownHTML(bytes.NewReader(input))
 	if err != nil {
 		return nil, err
 	}
 	body, err := doc.Find(atom.Body.String()).Html()
 	return []byte(body), err
+}
+
+// Tokenization gives expansion the source offsets needed to preserve Markdown.
+// Validate the resulting HTML tree before it can reach legacy dispatch.
+func parseExpandedMarkdownHTML(input io.Reader) (*goquery.Document, error) {
+	doc, err := goquery.NewDocumentFromReader(input)
+	if err != nil {
+		return nil, err
+	}
+	if doc.Find("embed[src]").Length() > 0 {
+		return nil, errors.New("unresolved embed directive after Markdown expansion")
+	}
+	var hasScriptPlugin bool
+	doc.Find("script[type]").EachWithBreak(func(_ int, script *goquery.Selection) bool {
+		typ, _ := script.Attr("type")
+		hasScriptPlugin = strings.HasPrefix(strings.ToLower(strings.TrimSpace(typ)), scriptPluginType)
+		return !hasScriptPlugin
+	})
+	if hasScriptPlugin {
+		return nil, errors.New("script plugins cannot be emitted faithfully as Markdown")
+	}
+	return doc, nil
 }
 
 // Entities prevent plain-text Markdown punctuation/newlines from turning

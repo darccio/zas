@@ -688,7 +688,7 @@ func (gen *Generator) walk(path string, info os.FileInfo, err error) (ierr error
 		// the source was ever a link. Skip both explicitly instead: a
 		// symlinked directory can point anywhere on the filesystem the
 		// build process can read - the same containment concern
-		// resolveEmbedSrc already handles for <embed src> - and following
+		// the built-in embed readers guard against - and following
 		// it would additionally need its own cycle detection, since
 		// filepath.Walk doesn't resolve symlinks on its own.
 		gen.printLine("~", path, "(symlink, not followed)")
@@ -1317,17 +1317,15 @@ func (gen *Generator) render(path string, input []byte) (err error) {
 			return
 		}
 	}
-	return gen.renderPrepared(path, processed.Bytes(), &data)
+	doc, err := gen.parseAndReplace(&processed, &data, headDropped)
+	if err != nil {
+		return err
+	}
+	return gen.renderDocument(path, doc, &data)
 }
 
-// renderPrepared consumes HTML whose page template has already executed.
-// Both the legacy renderer and opt-in Markdown preparation share this final
-// metadata/body extraction and layout pass.
-func (gen *Generator) renderPrepared(path string, input []byte, data *ZasData) (err error) {
-	doc, err := gen.parseAndReplace(bytes.NewReader(input), data, headDropped)
-	if err != nil {
-		return
-	}
+// renderDocument extracts metadata and body content, then renders the layout.
+func (gen *Generator) renderDocument(path string, doc *goquery.Document, data *ZasData) (err error) {
 	if lost := doc.Find(atom.Head.String()).Children(); lost.Length() > 0 {
 		// HTML5's tree construction sends a handful of elements (script,
 		// meta, link, base, style, title) straight into <head> when they're
@@ -1385,8 +1383,7 @@ func (gen *Generator) renderPrepared(path string, input []byte, data *ZasData) (
 		// is still fully parsed above (so its own template/embeds/page
 		// config all work exactly as before) and stays fully readable and
 		// processable when pulled in elsewhere: Markdown/Plain/Html read
-		// and process the target file directly via os.ReadFile and
-		// resolveEmbedSrc, independent of this decision.
+		// and process the target file directly, independent of this decision.
 		//
 		// The flag only lives inside the page's own content, so walk can't
 		// know about it before render parses this far - meaning an
@@ -1513,7 +1510,7 @@ func (gen *Generator) copy(dstPath, srcPath string) (err error) {
 }
 
 // resolveEmbedSrc resolves an <embed src="..."> attribute to an absolute
-// path and rejects any result that falls outside the site root - the
+// path and rejects paths that lexically fall outside the site root - the
 // process's current directory, the same base every embed src not resolved
 // against baseDir is still ultimately read relative to (see walk's use of
 // "." and BuildDeployPath). Without this check, an absolute src or a "../"
@@ -1552,6 +1549,43 @@ func (gen *Generator) resolveEmbedSrc(baseDir, src string) (string, error) {
 	return target, nil
 }
 
+// embedTargetPath returns the canonical target relative to the site root.
+// Resolving first preserves existing in-site absolute symlinks. The result
+// must still be opened through os.Root: a link can change after resolution.
+func embedTargetPath(resolved string) (string, error) {
+	root, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", err
+	}
+	target, err := filepath.EvalSymlinks(resolved)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(root, target)
+	if err != nil || !filepath.IsLocal(rel) {
+		return "", fmt.Errorf("embed target %q escapes the site root through a symlink", resolved)
+	}
+	return rel, nil
+}
+
+func readEmbedTarget(resolved string) ([]byte, string, error) {
+	root, err := os.OpenRoot(".")
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = root.Close() }()
+	target, err := embedTargetPath(resolved)
+	if err != nil {
+		return nil, "", err
+	}
+	input, err := root.ReadFile(target)
+	return input, target, err
+}
+
 // embedTargetModTime returns the latest mtime among path's own literal
 // <embed src="..."> targets, recursed the same way the markdown and html
 // embed handlers themselves recurse (plain never re-parses its target, and
@@ -1567,18 +1601,20 @@ func (gen *Generator) resolveEmbedSrc(baseDir, src string) (string, error) {
 // the zero Time if path has no (trackable) embed targets, matching
 // sourceIsNewer's other dependency mtimes' zero-value handling.
 func (gen *Generator) embedTargetModTime(path, baseDir string) time.Time {
-	return gen.scanEmbedTargets(path, baseDir, map[string]struct{}{}, 0)
-}
-
-func (gen *Generator) scanEmbedTargets(path, baseDir string, visited map[string]struct{}, depth int) time.Time {
-	var latest time.Time
-	if depth >= maxEmbedDepth {
-		return latest
-	}
 	input, err := os.ReadFile(path)
 	if err != nil {
-		return latest
+		return time.Time{}
 	}
+	root, err := os.OpenRoot(".")
+	if err != nil {
+		return time.Time{}
+	}
+	defer func() { _ = root.Close() }()
+	return gen.scanEmbedTargets(root, input, baseDir, map[string]struct{}{}, 0)
+}
+
+func (gen *Generator) scanEmbedTargets(root *os.Root, input []byte, baseDir string, visited map[string]struct{}, depth int) time.Time {
+	var latest time.Time
 	z := html5.NewTokenizer(bytes.NewReader(input))
 	for {
 		tt := z.Next()
@@ -1615,12 +1651,25 @@ func (gen *Generator) scanEmbedTargets(path, baseDir string, visited map[string]
 			continue
 		}
 		visited[resolved] = struct{}{}
-		if info, statErr := os.Stat(resolved); statErr == nil && info.ModTime().After(latest) {
+		plugin := strings.ToLower(gen.resolveMIMETypePlugin(typ))
+		if _, builtin := embedPlugin(plugin); !builtin {
+			if info, statErr := os.Stat(resolved); statErr == nil && info.ModTime().After(latest) {
+				latest = info.ModTime()
+			}
+			continue
+		}
+		target, err := embedTargetPath(resolved)
+		if err != nil {
+			continue
+		}
+		if info, statErr := root.Stat(target); statErr == nil && info.ModTime().After(latest) {
 			latest = info.ModTime()
 		}
-		if name := strings.ToLower(gen.resolveMIMETypePlugin(typ)); name == "markdown" || name == "html" {
-			if sub := gen.scanEmbedTargets(resolved, filepath.Dir(resolved), visited, depth+1); sub.After(latest) {
-				latest = sub
+		if depth+1 < maxEmbedDepth && (plugin == "markdown" || plugin == "html") {
+			if nested, err := root.ReadFile(target); err == nil {
+				if sub := gen.scanEmbedTargets(root, nested, filepath.Dir(resolved), visited, depth+1); sub.After(latest) {
+					latest = sub
+				}
 			}
 		}
 	}
@@ -1633,7 +1682,7 @@ func (gen *Generator) markdown(e *goquery.Selection, _ *goquery.Document, data *
 		if err != nil {
 			return err
 		}
-		mdInput, err := os.ReadFile(resolved)
+		mdInput, _, err := readEmbedTarget(resolved)
 		if err != nil {
 			return err
 		}
@@ -1672,8 +1721,7 @@ func (gen *Generator) plain(e *goquery.Selection, _ *goquery.Document, data *Zas
 		if err != nil {
 			return err
 		}
-		var input []byte
-		input, err = os.ReadFile(resolved)
+		input, _, err := readEmbedTarget(resolved)
 		if err != nil {
 			return err
 		}
@@ -1698,8 +1746,7 @@ func (gen *Generator) html(e *goquery.Selection, _ *goquery.Document, data *ZasD
 		if err != nil {
 			return err
 		}
-		var input []byte
-		input, err = os.ReadFile(resolved)
+		input, _, err := readEmbedTarget(resolved)
 		if err != nil {
 			return err
 		}
