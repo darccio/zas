@@ -51,7 +51,7 @@ func (zd *ZasData) pageDate(key string) (time.Time, error) {
 		// follow an alias to its scalar before validating the spelling.
 		if zd.pageConfigSource != nil {
 			var fields map[interface{}]yaml.Node
-			if err := yaml.Unmarshal(zd.pageConfigSource, &fields); err != nil {
+			if err := decodePageConfig(zd.pageConfigSource, &fields); err != nil {
 				return time.Time{}, fmt.Errorf("config value %q: %w", key, err)
 			}
 			node := fields[key]

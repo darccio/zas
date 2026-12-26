@@ -147,8 +147,8 @@ func TestPageOptsOutOfTemplating(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := pageOptsOutOfTemplating([]byte(tt.input)); got != tt.want {
-				t.Errorf("pageOptsOutOfTemplating(%q) = %v, want %v", tt.input, got, tt.want)
+			if got, err := pageOptsOutOfTemplating([]byte(tt.input)); err != nil || got != tt.want {
+				t.Errorf("pageOptsOutOfTemplating(%q) = (%v, %v), want (%v, nil)", tt.input, got, err, tt.want)
 			}
 		})
 	}

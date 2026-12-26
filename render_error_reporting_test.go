@@ -19,6 +19,8 @@
 package zas
 
 import (
+	"errors"
+	"fmt"
 	thtml "html/template"
 	"os"
 	"path/filepath"
@@ -84,13 +86,12 @@ func TestRenderParseAndReplaceErrorNotPrintedInline(t *testing.T) {
 // could never be non-nil. It must now propagate a real error for malformed
 // YAML in the page's config comment.
 func TestExtractPageConfigPropagatesYAMLError(t *testing.T) {
-	gen := &Generator{}
 	src := "<!-- language: ru\n\tbad: true\n-->\n<h1>Hi</h1>"
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader(src))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := gen.extractPageConfig(doc); err == nil {
+	if _, _, err := extractPageConfig(doc); err == nil {
 		t.Fatal("extractPageConfig() with a malformed YAML config comment: want error, got nil")
 	}
 }
@@ -120,5 +121,63 @@ func TestRenderReportsMalformedPageConfigCommentButKeepsGoing(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "<h1>Hi</h1>") {
 		t.Fatalf("deploy output = %q, want the page body still rendered despite the malformed config comment", out)
+	}
+}
+
+func TestRenderRejectsOversizedPageConfigBeforeTemplating(t *testing.T) {
+	gen := newRenderTestGenerator(t)
+	src := "<!--\npublish: false\ntemplate: false\nsummary: " +
+		strings.Repeat("a", maxPageConfigBytes) + "\n-->\n<h1>{{invalid}}</h1>"
+
+	err := gen.render("page.html", []byte(src))
+	if !errors.Is(err, errPageConfigRejected) || !strings.Contains(err.Error(), "bytes") {
+		t.Fatalf("render() error = %v, want metadata size rejection before template parsing", err)
+	}
+	if _, err := os.Stat(filepath.Join("deploy", "page.html")); !os.IsNotExist(err) {
+		t.Fatalf("rejected page should not be deployed, stat error = %v", err)
+	}
+}
+
+func TestRenderMarkdownRejectsOversizedFinalPageConfig(t *testing.T) {
+	gen := newRenderTestGenerator(t)
+	src := "<!--\npublish: false\nsummary: " + strings.Repeat("a", maxPageConfigBytes) +
+		"\n-->\n# Example"
+	if err := os.WriteFile("page.md", []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := gen.renderMarkdown("page.md"); !errors.Is(err, errPageConfigRejected) {
+		t.Fatalf("renderMarkdown() error = %v, want metadata rejection", err)
+	}
+	if _, err := os.Stat(filepath.Join("deploy", "page.html")); !os.IsNotExist(err) {
+		t.Fatalf("rejected page should not be deployed, stat error = %v", err)
+	}
+}
+
+func TestPageConfigMappingBudget(t *testing.T) {
+	var comment strings.Builder
+	comment.WriteString("nested:\n  -\n")
+	// One outer entry plus the nested mapping fill the document budget.
+	for i := 0; i < maxPageConfigEntries-1; i++ {
+		fmt.Fprintf(&comment, "    field%d: true\n", i)
+	}
+	var config map[interface{}]interface{}
+	if err := decodePageConfig([]byte(comment.String()), &config); err != nil {
+		t.Fatalf("metadata at the entry limit: %v", err)
+	}
+	comment.WriteString("    last: true\n")
+	if err := decodePageConfig([]byte(comment.String()), &config); !errors.Is(err, errPageConfigRejected) {
+		t.Fatalf("metadata above the entry limit: got %v, want rejection", err)
+	}
+}
+
+func TestPageConfigRejectsDuplicateInsideSequence(t *testing.T) {
+	comment := []byte("title: A page\nitems: [{name: first, name: second}]\n")
+	var config map[interface{}]interface{}
+	err := decodePageConfig(comment, &config)
+	if !errors.Is(err, errPageConfigRejected) || !strings.Contains(err.Error(), "mapping key already defined") {
+		t.Fatalf("decodePageConfig() error = %v, want a duplicate key rejection", err)
+	}
+	if config != nil {
+		t.Fatalf("rejected metadata should not be decoded, got %v", config)
 	}
 }

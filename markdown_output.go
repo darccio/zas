@@ -21,7 +21,6 @@ import (
 	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/parser"
 	"github.com/yuin/goldmark/text"
-	yaml "go.yaml.in/yaml/v3"
 	html5 "golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
 )
@@ -445,8 +444,13 @@ func (gen *Generator) recoverMarkdownOwnership() error {
 func (gen *Generator) renderMarkdownTwin(path string, input []byte) error {
 	data := NewZasData(path, gen)
 	data.Directory, _, _ = gen.loadZasDirectoryConfig(path)
-	data.Page = earlyPageConfig(input)
 	data.pageConfigSource, _ = leadingConfigComment(input)
+	if err := decodePageConfig(data.pageConfigSource, &data.Page); err != nil {
+		if errors.Is(err, errPageConfigRejected) {
+			return err
+		}
+		data.Page = nil
+	}
 	var preview bytes.Buffer
 	if err := markdownConverter.Convert(input, &preview); err != nil {
 		return err
@@ -462,7 +466,7 @@ func (gen *Generator) renderMarkdownTwin(path string, input []byte) error {
 	comment, hasComment := leadingConfigComment(processed)
 	if hasComment {
 		var finalPage map[interface{}]interface{}
-		if err := yaml.Unmarshal(comment, &finalPage); err != nil {
+		if err := decodePageConfig(comment, &finalPage); err != nil {
 			return fmt.Errorf("rendered Markdown page configuration: %w", err)
 		}
 		data.Page = finalPage
@@ -495,7 +499,14 @@ func (gen *Generator) renderMarkdownTwin(path string, input []byte) error {
 }
 
 func executeMarkdownTemplate(input []byte, data *ZasData) ([]byte, error) {
-	if pageOptsOutOfTemplating(input) || !bytes.Contains(input, templateActionOpen) {
+	if !bytes.Contains(input, templateActionOpen) {
+		return input, nil
+	}
+	optedOut, err := pageOptsOutOfTemplating(input)
+	if err != nil {
+		return nil, err
+	}
+	if optedOut {
 		return input, nil
 	}
 	parsed, err := template.New("current").Parse(string(input))

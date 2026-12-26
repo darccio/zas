@@ -55,7 +55,15 @@ tags: [go, writing]
 # My article
 ```
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:b53544a4dc22b7d0ff194b56568ab220e5d5222b9b7ee3c99415e761af5c3564 -->
+
 For resolved settings such as `language`, page metadata takes precedence over the nearest directory `.zas.yml`, which takes precedence over site settings. Page metadata remains available through `.Page`.
+
+Page metadata comments may contain up to 64 KiB and 256 mapping entries in total, including entries in nested maps. Zas rejects the page if its metadata exceeds either limit or contains a duplicate mapping key.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 | Page setting | Effect |
 | --- | --- |

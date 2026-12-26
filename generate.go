@@ -1147,24 +1147,27 @@ func mayDefineTemplateKey(content []byte) bool {
 // the same as one without a "template" key (templating proceeds as
 // before): extractPageConfig will report the same malformed comment once
 // the page reaches it further down the pipeline, so it doesn't need to be
-// reported twice.
-func pageOptsOutOfTemplating(input []byte) bool {
+// reported twice. A metadata rejection is returned to the caller.
+func pageOptsOutOfTemplating(input []byte) (bool, error) {
 	content, ok := leadingConfigComment(input)
 	if !ok {
-		return false
+		return false, nil
 	}
 	if !mayDefineTemplateKey(content) {
 		// yaml could only confirm what the scan above already
 		// established, and it is by far the most expensive thing this
 		// function does - see mayDefineTemplateKey.
-		return false
+		return false, nil
 	}
 	var config map[interface{}]interface{}
-	if err := yaml.Unmarshal(content, &config); err != nil {
-		return false
+	if err := decodePageConfig(content, &config); err != nil {
+		if errors.Is(err, errPageConfigRejected) {
+			return false, err
+		}
+		return false, nil
 	}
 	runTemplate, ok := config["template"].(bool)
-	return ok && !runTemplate
+	return ok && !runTemplate, nil
 }
 
 // earlyPageConfig extracts a best-effort preview of a page's own Page
@@ -1199,7 +1202,7 @@ func earlyPageConfig(input []byte) map[interface{}]interface{} {
 		return nil
 	}
 	var config map[interface{}]interface{}
-	if err := yaml.Unmarshal(content, &config); err != nil {
+	if err := decodePageConfig(content, &config); err != nil {
 		return nil
 	}
 	return config
@@ -1265,57 +1268,36 @@ var templateActionOpen = []byte("{{")
  * opts out with "template: false" (see pageOptsOutOfTemplating).
  */
 func (gen *Generator) render(path string, input []byte) (err error) {
-	var processed bytes.Buffer
-	// Building context and rendering template.
 	data := NewZasData(path, gen)
 	data.Directory, _, _ = gen.loadZasDirectoryConfig(path)
-	// The "{{" check goes first, and that order is load-bearing rather
-	// than stylistic: when input has no "{{" at all, templating and the
-	// opt-out branch below produce byte-identical output regardless of
-	// what the page's config comment says, so pageOptsOutOfTemplating's
-	// answer cannot change the outcome, and || short-circuits it away
-	// entirely. That matters because mayDefineTemplateKey's guards are
-	// deliberately one-sided (an innocuous "!" or backslash anywhere in
-	// the comment - "Hi!", a Windows path in a title - still falls
-	// through to a real yaml.Unmarshal); putting bytes.Contains first
-	// means a plain page never pays for that parse over a question whose
-	// answer was never going to matter.
-	if !bytes.Contains(input, templateActionOpen) || pageOptsOutOfTemplating(input) {
-		// input flows through unchanged: no text/template parsing or
-		// execution at all, so a literal {{ }} anywhere in it - including
-		// inside a fenced code block - survives verbatim into the rest of
-		// the pipeline below (HTML5 parsing, embeds, page config, ...),
-		// exactly like every other byte of a normal page would.
-		_, _ = processed.Write(input)
-	} else {
-		var template *ttext.Template
-		if template, err = ttext.New("current").Parse(string(input)); err != nil {
-			return
+	if !bytes.Contains(input, templateActionOpen) {
+		return gen.renderPrepared(path, input, &data)
+	}
+
+	// The page template sees a preview of its metadata and title. The
+	// layout still gets the final values from the rendered HTML.
+	comment, _ := leadingConfigComment(input)
+	var preview map[interface{}]interface{}
+	if err := decodePageConfig(comment, &preview); err != nil {
+		if errors.Is(err, errPageConfigRejected) {
+			return err
 		}
-		// data.Page and data.FirstTitle are normally only populated after
-		// this very template executes (see the extractPageConfig/getTitle
-		// calls below), since both are derived from the page's own
-		// rendered, HTML5-parsed output - so a page body referencing
-		// {{.Page}}, {{.Title}}, or {{.FirstTitle}} always saw them empty,
-		// even though the identical expression works fine in the layout
-		// (which only runs once render has already finished, via
-		// Generate). Give the page body a best-effort preview of each,
-		// extracted straight from input's raw bytes before this Execute
-		// call runs. The canonical extractPageConfig/getTitle calls below
-		// still run unconditionally afterward and overwrite both with the
-		// real value, so the layout's own view is completely unaffected by
-		// whatever preview the page body saw.
-		data.Page = earlyPageConfig(input)
-		data.pageConfigSource, _ = leadingConfigComment(input)
-		if title, ok := leadingH1Text(input); ok {
-			data.FirstTitle = title
-		}
-		// Pass a pointer: text/template only sees pointer-receiver methods
-		// (Title, E, URL, ...) on an addressable value, and a plain "data" here
-		// is not addressable.
-		if err = template.Execute(&processed, &data); err != nil {
-			return
-		}
+		preview = nil
+	}
+	if runTemplate, ok := preview["template"].(bool); ok && !runTemplate {
+		return gen.renderPrepared(path, input, &data)
+	}
+	data.Page, data.pageConfigSource = preview, comment
+	if title, ok := leadingH1Text(input); ok {
+		data.FirstTitle = title
+	}
+	template, err := ttext.New("current").Parse(string(input))
+	if err != nil {
+		return err
+	}
+	var processed bytes.Buffer
+	if err := template.Execute(&processed, &data); err != nil {
+		return err
 	}
 	return gen.renderPrepared(path, processed.Bytes(), &data)
 }
@@ -1346,8 +1328,10 @@ func (gen *Generator) renderPrepared(path string, input []byte, data *ZasData) (
 	}
 	gen.cleanUnnecessaryPTags(doc)
 	var pageErr error
-	data.pageConfigSource = pageConfigComment(doc)
-	data.Page, pageErr = gen.extractPageConfig(doc)
+	data.Page, data.pageConfigSource, pageErr = extractPageConfig(doc)
+	if errors.Is(pageErr, errPageConfigRejected) {
+		return pageErr
+	}
 	if pageErr != nil {
 		// A malformed page-config comment is reported but doesn't abort the
 		// render: it's kept out of the named err return (unlike every other
@@ -1454,11 +1438,11 @@ func (gen *Generator) getTitle(doc *goquery.Document) (title string) {
  * order, so the established "config comment as the very first line" layout
  * keeps working exactly as before.
  */
-func (gen *Generator) extractPageConfig(doc *goquery.Document) (config map[interface{}]interface{}, err error) {
-	if comment := pageConfigComment(doc); comment != nil {
-		err = yaml.Unmarshal(comment, &config)
-	}
-	return
+func extractPageConfig(doc *goquery.Document) (map[interface{}]interface{}, []byte, error) {
+	comment := pageConfigComment(doc)
+	var config map[interface{}]interface{}
+	err := decodePageConfig(comment, &config)
+	return config, comment, err
 }
 
 // pageConfigComment returns the same top-level comment used for Page, so
