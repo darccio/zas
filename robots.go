@@ -19,6 +19,8 @@
 package zas
 
 import (
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -47,16 +49,9 @@ const minimalRobotsTxt = "User-agent: *\nAllow: /\n"
 // previously-appended line.
 func (gen *Generator) appendSitemapToRobots(sitemapURL string) error {
 	path := gen.BuildDeployPath(robotsFileName)
-	existing, err := os.ReadFile(path)
+	existing, err := readDeployRobots(gen.GetDeployPath())
 	if err != nil {
-		if !os.IsNotExist(err) {
-			return err
-		}
-		content := minimalRobotsTxt + "Sitemap: " + sitemapURL + "\n"
-		return gen.atomicWriteFile(path, func(w io.Writer) error {
-			_, writeErr := io.WriteString(w, content)
-			return writeErr
-		})
+		return fmt.Errorf("%s: %w", path, err)
 	}
 	if robotsHasSitemapDirective(string(existing), sitemapURL) {
 		return nil
@@ -70,6 +65,45 @@ func (gen *Generator) appendSitemapToRobots(sitemapURL string) error {
 		_, writeErr := io.WriteString(w, content)
 		return writeErr
 	})
+}
+
+func readDeployRobots(deployPath string) ([]byte, error) {
+	root, err := os.OpenRoot(deployPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+
+	entry, err := root.Lstat(robotsFileName)
+	if os.IsNotExist(err) {
+		return []byte(minimalRobotsTxt), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !entry.Mode().IsRegular() {
+		return nil, errors.New("expected a regular file without symlinks")
+	}
+
+	f, err := root.OpenFile(robotsFileName, os.O_RDONLY|robotsReadFlags, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	opened, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	// Root confines the open, but can follow links within the root. Check
+	// that the name still directly refers to the regular file we opened.
+	entry, err = root.Lstat(robotsFileName)
+	if err != nil {
+		return nil, err
+	}
+	if !opened.Mode().IsRegular() || !entry.Mode().IsRegular() || !os.SameFile(opened, entry) {
+		return nil, errors.New("file changed during open or is not a regular file")
+	}
+	return io.ReadAll(f)
 }
 
 // robotsHasSitemapDirective reports whether content already has a
