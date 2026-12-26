@@ -93,7 +93,10 @@ func TestShardSitemapEntriesByCount(t *testing.T) {
 	restore := overrideSitemapLimits(t, 2, 1<<30)
 	defer restore()
 	entries := []*sitemapEntry{{loc: "a"}, {loc: "b"}, {loc: "c"}, {loc: "d"}, {loc: "e"}}
-	shards := shardSitemapEntries(entries)
+	shards, err := shardSitemapEntries(entries, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(shards) != 3 {
 		t.Fatalf("shardSitemapEntries() = %d shards, want 3", len(shards))
 	}
@@ -103,18 +106,21 @@ func TestShardSitemapEntriesByCount(t *testing.T) {
 }
 
 func TestShardSitemapEntriesByBytes(t *testing.T) {
-	restore := overrideSitemapLimits(t, 1000, 1)
+	restore := overrideSitemapLimits(t, 1000, sitemapXMLOverhead+50)
 	defer restore()
 	entries := []*sitemapEntry{{loc: "a"}, {loc: "b"}, {loc: "c"}}
-	shards := shardSitemapEntries(entries)
+	shards, err := shardSitemapEntries(entries, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(shards) != 3 {
 		t.Fatalf("shardSitemapEntries() = %d shards, want 3 (byte cap forces one entry per shard)", len(shards))
 	}
 }
 
 func TestShardSitemapEntriesEmpty(t *testing.T) {
-	if shards := shardSitemapEntries(nil); shards != nil {
-		t.Fatalf("shardSitemapEntries(nil) = %v, want nil", shards)
+	if shards, err := shardSitemapEntries(nil, nil); shards != nil || err != nil {
+		t.Fatalf("shardSitemapEntries(nil, nil) = %v, %v; want nil, nil", shards, err)
 	}
 }
 

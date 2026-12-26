@@ -23,7 +23,15 @@ Zas writes a sitemap containing generated pages and updates the deploy copy of `
 
 Sitemap modification dates use source git history, falling back to file modification time when needed. Unlike sitemap dates, publication metadata never falls back to file modification time. In GitHub Actions, use `fetch-depth: 0` for accurate history.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:dc67df1dec8ccd08aec0f05ac810424c137d9ec14496a20c0a5ac10bd99b4957 -->
+
 Matching relative paths under language directories receive reciprocal sitemap `hreflang` links. Pages without a translated sibling remain valid.
+
+Sitemap generation fails before writing sitemap files if a translation cluster exceeds 256 pages, the estimated alternate links across the build exceed 450 MB, or one URL and its alternates cannot fit in a single sitemap shard.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## RSS 2.0
 

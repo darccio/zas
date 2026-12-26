@@ -2,7 +2,9 @@ package zas
 
 import (
 	"os"
+	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -175,4 +177,61 @@ func TestGenerateSitemapHreflangDuplicateLanguageFails(t *testing.T) {
 		t.Fatalf("generate() error = %v, want it to mention the duplicate-language conflict", err)
 	}
 	assertDeployMissing(t, "sitemap.xml")
+}
+
+func TestGenerateSitemapHreflangCountsTowardShardSize(t *testing.T) {
+	const maxBytes = 850
+	defer overrideSitemapLimits(t, 1000, maxBytes)()
+	newTestSite(t, "sitemap-i18n-site")
+	if err := generate(t); err != nil {
+		t.Fatal(err)
+	}
+	assertDeployHas(t, "sitemap-index.xml")
+	shards, err := filepath.Glob(".zas/deploy/sitemap-[0-9]*.xml")
+	if err != nil || len(shards) < 2 {
+		t.Fatalf("expected multiple sitemap shards, got %v (%v)", shards, err)
+	}
+	var all strings.Builder
+	for _, shard := range shards {
+		out, err := os.ReadFile(shard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(out) > maxBytes {
+			t.Errorf("%s is %d bytes, exceeds budget of %d", shard, len(out), maxBytes)
+		}
+		all.Write(out)
+	}
+	if links := hreflangLinksIn(urlBlockFor(t, all.String(), "https://example.com/index.html")); len(links) != 3 {
+		t.Fatalf("index page has %d alternate links after sharding, want 3", len(links))
+	}
+}
+
+func TestGenerateSitemapHreflangBuildBudget(t *testing.T) {
+	old := sitemapMaxAlternateBytes
+	t.Cleanup(func() { sitemapMaxAlternateBytes = old })
+	// Each fixture cluster fits by itself, but their combined expansion
+	// exceeds the budget even if every URL gets its own shard.
+	sitemapMaxAlternateBytes = 1000
+	defer overrideSitemapLimits(t, 1, 1<<30)()
+	newTestSite(t, "sitemap-i18n-site")
+	if err := generate(t); err == nil || !strings.Contains(err.Error(), "translation links exceed the build budget") {
+		t.Fatalf("generate() = %v, want a translation link budget error", err)
+	}
+	for _, name := range []string{"sitemap.xml", "sitemap-index.xml", "sitemap-1.xml"} {
+		assertDeployMissing(t, name)
+	}
+}
+
+func TestHreflangClusterMemberLimit(t *testing.T) {
+	var entries []*sitemapEntry
+	for i := 0; i <= sitemapMaxTranslationMembers; i++ {
+		entries = append(entries, &sitemapEntry{language: strconv.Itoa(i), clusterKey: "index.html"})
+	}
+	if _, err := buildHreflangClusters(entries[:len(entries)-1]); err != nil {
+		t.Fatalf("cluster at the member limit was rejected: %v", err)
+	}
+	if _, err := buildHreflangClusters(entries); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("oversized cluster returned %v, want a member limit error", err)
+	}
 }
