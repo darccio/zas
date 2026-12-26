@@ -339,7 +339,8 @@ func (gen *Generator) sitemapPageMeta(sourcePath string) (language, langDir stri
 	if err != nil {
 		return "", "", false, err
 	}
-	dirConfig, _, _ := gen.loadZasDirectoryConfig(sourcePath)
+	entry, _ := gen.resolveDirConfig(sourcePath)
+	dirConfig := entry.config
 	var dirLanguage string
 	var dirHasLanguage bool
 	if dirConfig != nil {
@@ -351,10 +352,8 @@ func (gen *Generator) sitemapPageMeta(sourcePath string) (language, langDir stri
 			dirLanguage, dirHasLanguage = s, true
 		}
 	}
-	if dirHasLanguage {
-		if dir, ok := nearestZasDirectoryConfigDir(sourcePath); ok && dir != "." {
-			langDir, hasLangDir = dir, true
-		}
+	if dirHasLanguage && entry.dir != "." {
+		langDir, hasLangDir = entry.dir, true
 	}
 	switch {
 	case pageHasLanguage:
@@ -388,27 +387,6 @@ func pageLanguageFromComment(sourcePath string) (language string, ok bool, err e
 		return "", false, fmt.Errorf("config value %q must be a string, got %T", "language", value)
 	}
 	return s, true, nil
-}
-
-// nearestZasDirectoryConfigDir finds the directory holding the nearest
-// ancestor DirConfigFile (.zas.yml) for sourcePath, walking upward exactly
-// like loadZasDirectoryConfig's own recursion (stopping at ".", the site
-// root, either way). It's a separate, uncached walk rather than a reuse of
-// loadZasDirectoryConfig's cache, which only stores a directory's resolved
-// config content and mtime, not which directory supplied it - this only
-// runs once per deployed URL on the sequential post-build sitemap pass,
-// not on render's hot path.
-func nearestZasDirectoryConfigDir(sourcePath string) (dir string, ok bool) {
-	dir = filepath.Dir(sourcePath)
-	for {
-		if _, err := os.Stat(filepath.Join(dir, DirConfigFile)); err == nil {
-			return dir, true
-		}
-		if dir == "." {
-			return "", false
-		}
-		dir = filepath.Dir(dir)
-	}
 }
 
 // sitemapClusterKey strips langDir (if hasLangDir) from deployRelPath,

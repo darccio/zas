@@ -892,6 +892,7 @@ func (gen *Generator) renderHTML(path string) (err error) {
 // nil when no DirConfigFile exists anywhere in the queried directory's
 // ancestry, and modTime is its zero value in that case too.
 type dirConfigEntry struct {
+	dir     string // Directory that supplied the config, including for inherited entries.
 	config  ConfigSection
 	modTime time.Time
 }
@@ -907,44 +908,64 @@ type dirConfigEntry struct {
  * config anywhere in its ancestry (the common case) would redo the whole
  * upward walk on every call instead of hitting the cache after the first.
  */
-func (gen *Generator) loadZasDirectoryConfig(currentpath string) (config ConfigSection, modTime time.Time, err error) {
+func (gen *Generator) loadZasDirectoryConfig(currentpath string) (ConfigSection, time.Time, error) {
+	entry, err := gen.resolveDirConfig(currentpath)
+	return entry.config, entry.modTime, err
+}
+
+func (gen *Generator) resolveDirConfig(currentpath string) (dirConfigEntry, error) {
+	if !filepath.IsLocal(currentpath) {
+		return dirConfigEntry{}, fmt.Errorf("directory config source %q is not relative to the site root", currentpath)
+	}
 	path := filepath.Dir(currentpath)
 	if entry, ok := gen.getCachedDirConfig(path); ok {
 		if entry.config == nil {
-			return nil, time.Time{}, os.ErrNotExist
+			return entry, os.ErrNotExist
 		}
-		return entry.config, entry.modTime, nil
+		return entry, nil
 	}
 	confPath := filepath.Join(path, DirConfigFile)
-	data, err := os.ReadFile(confPath)
+	data, modTime, err := readDirConfig(confPath)
 	if err != nil {
-		// Maybe .zas.yml is in an upper directory (already cached or not),
-		// so we call this recursively. Unless we are at current working
-		// directory.
+		// An unavailable config (including a link outside the site) is
+		// skipped in favor of the nearest readable ancestor config.
 		var entry dirConfigEntry
 		if path != "." {
-			entry.config, entry.modTime, err = gen.loadZasDirectoryConfig(path)
+			entry, err = gen.resolveDirConfig(path)
+		} else {
+			err = os.ErrNotExist
 		}
 		gen.setCachedDirConfig(path, entry)
-		return entry.config, entry.modTime, err
+		return entry, err
 	}
-	config = make(ConfigSection)
+	config := make(ConfigSection)
 	if yamlErr := yaml.Unmarshal(data, &config); yamlErr != nil {
-		// A malformed .zas.yml would otherwise look like a completely
-		// successful, merely empty, config load (err == nil here), and that
-		// empty config is about to be memoized for the rest of this run: no
-		// page under this directory would ever see a diagnostic for it.
-		// Route it through the same aggregation/reporting path every other
-		// config-loading failure (parseLayout, loadI18N, ...) already uses,
-		// so it surfaces once, without aborting the rest of the build.
+		// Report malformed configuration without aborting other renders.
 		err = fmt.Errorf("%s: %w", confPath, yamlErr)
 		gen.recordErr(err)
 	}
-	if info, statErr := os.Stat(confPath); statErr == nil {
+	entry := dirConfigEntry{dir: path, config: config, modTime: modTime}
+	gen.setCachedDirConfig(path, entry)
+	return entry, err
+}
+
+func readDirConfig(path string) ([]byte, time.Time, error) {
+	// Run walks the current directory. Resolve the entire path beneath that
+	// root during open, so replacing a symlink cannot bypass containment.
+	f, err := os.OpenInRoot(".", path)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	var modTime time.Time
+	if info, statErr := f.Stat(); statErr == nil {
 		modTime = info.ModTime()
 	}
-	gen.setCachedDirConfig(path, dirConfigEntry{config: config, modTime: modTime})
-	return config, modTime, err
+	return data, modTime, nil
 }
 
 /*
