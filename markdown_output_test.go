@@ -537,3 +537,17 @@ func snapshotMarkdownDeploy(t *testing.T) map[string]string {
 	}
 	return files
 }
+
+func TestExpandedMarkdownHTMLRejectsRemainingDirectives(t *testing.T) {
+	for _, html := range []string{
+		`<embed src="partial.txt" type="text/plain">`,
+		`<script type="application/zas+example"></script>`,
+	} {
+		if _, err := parseExpandedMarkdownHTML(strings.NewReader(html)); err == nil {
+			t.Errorf("expected remaining directive to be rejected: %s", html)
+		}
+	}
+	if _, err := parseExpandedMarkdownHTML(strings.NewReader(`<code>&lt;embed src="example.txt"&gt;</code>`)); err != nil {
+		t.Fatalf("escaped directive example rejected: %v", err)
+	}
+}

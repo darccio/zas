@@ -246,3 +246,40 @@ func TestGenerateAllowsPageRelativeEmbedOneLevelUpStillInsideRoot(t *testing.T) 
 		t.Fatalf("deployed section/reader.html = %q, want it to contain %q", got, "shared content")
 	}
 }
+
+func TestReadEmbedTargetSymlinkBoundary(t *testing.T) {
+	parent := t.TempDir()
+	site := filepath.Join(parent, "site")
+	if err := os.Mkdir(site, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(site)
+	const content = "public fixture"
+	if err := os.WriteFile("local.txt", []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(parent, "outside.txt")
+	if err := os.WriteFile(outside, []byte("outside fixture"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range map[string]string{
+		"local-link":   filepath.Join(site, "local.txt"),
+		"outside-link": outside,
+		"outside-dir":  "..",
+	} {
+		if err := os.Symlink(target, name); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+	}
+
+	got, canonical, err := readEmbedTarget(filepath.Join(site, "local-link"))
+	if err != nil || string(got) != content || canonical != "local.txt" {
+		t.Fatalf("in-site symlink: got (%q, %q, %v), want (%q, local.txt, nil)", got, canonical, err, content)
+	}
+	for _, name := range []string{"outside-link", filepath.Join("outside-dir", "outside.txt")} {
+		got, _, err := readEmbedTarget(filepath.Join(site, name))
+		if err == nil || len(got) != 0 {
+			t.Errorf("%s: expected an error and no content", name)
+		}
+	}
+}
